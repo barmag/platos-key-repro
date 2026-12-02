@@ -1,11 +1,11 @@
 [project]
 name = "platos-key-repro"
 version = "0.1.0"
-description = "Minimal proof-of-concept reproduction of Plato's Key (Hazy Research, 2026) on Gemma-2-2B and Qwen2.5-1.5B."
+description = "Reproduction of Plato's Key (Hazy Research, 2026): cross-model factual key transfer via Procrustes across Gemma-2/3/4 and Qwen2.5/3 pairs."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "transformers>=4.46,<5",
+    "transformers>=5.10,<5.17",
     "datasets",
     "accelerate",
     "huggingface-hub",

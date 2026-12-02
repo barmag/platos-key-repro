@@ -17,9 +17,12 @@ from platos_key.mknn import compute_mknn_matrix
 from platos_key.modeling import (
     DEFAULT_DONOR_ID,
     DEFAULT_RECIPIENT_ID,
+    collect_subject_routing,
+    describe_text_arch,
     evaluate_swaps_exact,
     evaluate_swaps_fast,
     load_model_and_tokenizer,
+    mean_topk_jaccard,
     target_first_token_id,
 )
 from platos_key.procrustes import (
@@ -64,6 +67,11 @@ def _evaluate_direction(
 
     print(f"\n=== Direction: {src_model_id} -> {dst_model_id} ({direction_key}) ===")
     dst_model, dst_tok = load_model_and_tokenizer(dst_model_id, device=device)
+    arch = describe_text_arch(dst_model.config)
+    print(
+        f"  Recipient arch: PLE={arch['has_ple']} MoE={arch['has_moe']} "
+        f"kv_dead_from_layer={arch['kv_dead_from_layer']}"
+    )
 
     val_first_ids = [target_first_token_id(dst_tok, r.target_true) for r in splits["val"]]
     test_first_ids = [target_first_token_id(dst_tok, r.target_true) for r in splits["test"]]
@@ -108,16 +116,24 @@ def _evaluate_direction(
     test_src_mknn = src_npz[f"test_L{l_src_mknn}"]
     test_dst_best = dst_npz[f"test_L{l_dst_best}"]
 
-    eval_conditions = {
-        "rotated_best": (apply_procrustes(pmap_best, test_src_best), l_dst_best),
-        "self_swap": (test_dst_best, l_dst_best),
-        "rotated_mknn": (apply_procrustes(pmap_mknn, test_src_mknn), l_dst_mknn),
-        "control_random": (apply_procrustes(pmap_random, test_src_best), l_dst_best),
-        "control_shuffled": (apply_procrustes(pmap_shuffled, test_src_best), l_dst_best),
+    mapped_best = apply_procrustes(pmap_best, test_src_best)
+    mapped_random = apply_procrustes(pmap_random, test_src_best)
+    mapped_shuffled = apply_procrustes(pmap_shuffled, test_src_best)
+
+    # name -> (mapped keys, recipient layer, mask PLE at swapped position downstream)
+    eval_conditions: dict[str, tuple[np.ndarray, int, bool]] = {
+        "rotated_best": (mapped_best, l_dst_best, False),
+        "self_swap": (test_dst_best, l_dst_best, False),
+        "rotated_mknn": (apply_procrustes(pmap_mknn, test_src_mknn), l_dst_mknn, False),
+        "control_random": (mapped_random, l_dst_best, False),
+        "control_shuffled": (mapped_shuffled, l_dst_best, False),
     }
+    if arch["has_ple"]:
+        eval_conditions["rotated_best_ple_masked"] = (mapped_best, l_dst_best, True)
+        eval_conditions["self_swap_ple_masked"] = (test_dst_best, l_dst_best, True)
 
     metrics: dict[str, Any] = {}
-    for cond_name, (mapped_keys, target_layer) in eval_conditions.items():
+    for cond_name, (mapped_keys, target_layer, mask_ple) in eval_conditions.items():
         res = evaluate_swaps_exact(
             dst_model,
             dst_tok,
@@ -127,8 +143,32 @@ def _evaluate_direction(
             batch_size=batch_size,
             max_new_tokens=max_new_tokens,
             max_examples=25 if cond_name == "rotated_best" else 5,
+            mask_ple=mask_ple,
         )
         metrics[cond_name] = res
+
+    routing: dict[str, float] | None = None
+    if arch["has_moe"]:
+        print("  Collecting MoE routing at swapped subject position...")
+        route_inputs = {
+            "self_swap": test_dst_best,
+            "rotated_best": mapped_best,
+            "control_random": mapped_random,
+            "control_shuffled": mapped_shuffled,
+            "no_swap": None,
+        }
+        routes = {
+            name: collect_subject_routing(
+                dst_model, dst_tok, test_pairs, keys, l_dst_best, batch_size=batch_size
+            )
+            for name, keys in route_inputs.items()
+        }
+        routing = {
+            name: mean_topk_jaccard(routes[name], routes["self_swap"])
+            for name in route_inputs
+            if name != "self_swap"
+        }
+        routing["n_moe_layers_after_swap"] = int(routes["self_swap"].shape[1])
 
     del dst_model
     gc.collect()
@@ -160,8 +200,11 @@ def _evaluate_direction(
             "val_mknn": float(mknn_mat[mknn_i, mknn_j]),
         },
         "retention_vs_self_swap": retention,
+        "recipient_arch": arch,
         "metrics": metrics,
     }
+    if routing is not None:
+        summary["routing_jaccard_vs_self_swap"] = routing
     heatmap_arrays = {
         f"{direction_key}_src_layers": np.array(src_layers, dtype=np.int32),
         f"{direction_key}_dst_layers": np.array(dst_layers, dtype=np.int32),
@@ -169,6 +212,10 @@ def _evaluate_direction(
         f"{direction_key}_dst_num_layers": np.array(dst_num_layers, dtype=np.int32),
         f"{direction_key}_transfer_mat": transfer_mat,
         f"{direction_key}_mknn_mat": mknn_mat,
+        f"{direction_key}_dst_kv_dead_from": np.array(
+            -1 if arch["kv_dead_from_layer"] is None else arch["kv_dead_from_layer"],
+            dtype=np.int32,
+        ),
     }
     return summary, heatmap_arrays
 
@@ -222,13 +269,21 @@ def main() -> None:
             f"  Best mKNN layers:     L{bm['donor_layer']} ({bm['donor_depth_pct']}%) -> "
             f"L{bm['recipient_layer']} ({bm['recipient_depth_pct']}%) [mKNN={bm['val_mknn']:.3f}]"
         )
-        for cond in ("self_swap", "rotated_best", "rotated_mknn", "control_random", "control_shuffled"):
-            m = res["metrics"][cond]
+        for cond, m in res["metrics"].items():
             print(
-                f"  {cond:<18} exact={m['exact_prefix_acc']*100:5.1f}%  "
+                f"  {cond:<24} exact={m['exact_prefix_acc']*100:5.1f}%  "
                 f"first_tok={m['first_token_acc']*100:5.1f}%"
             )
         print(f"  Retention vs self-swap: {res['retention_vs_self_swap']*100:5.1f}%")
+        if res["recipient_arch"]["kv_dead_from_layer"] is not None:
+            print(f"  Recipient KV-shared dead zone: L>={res['recipient_arch']['kv_dead_from_layer']}")
+        if "routing_jaccard_vs_self_swap" in res:
+            rj = res["routing_jaccard_vs_self_swap"]
+            print(
+                "  Routing Jaccard vs self-swap: "
+                + ", ".join(f"{k}={v:.3f}" for k, v in rj.items() if k != "n_moe_layers_after_swap")
+                + f" (over {rj['n_moe_layers_after_swap']} layers)"
+            )
 
         flips = [ex for ex in res["metrics"]["rotated_best"]["examples"] if ex["flipped_to_donor"]]
         if flips:

@@ -27,7 +27,7 @@ def load_model_and_tokenizer(model_id: str, device: str | None = None) -> tuple[
     """Load causal LM and fast tokenizer with Strix Halo / Gemma-2 safe settings."""
     dev = resolve_device(device)
     dtype = torch.bfloat16 if dev.startswith("cuda") else torch.float32
-    model_kwargs: dict[str, Any] = {"torch_dtype": dtype}
+    model_kwargs: dict[str, Any] = {"dtype": dtype}
     if "gemma-2" in model_id.lower() or "gemma2" in model_id.lower():
         # Gemma-2 requires bfloat16 + eager attention on ROCm to avoid softcap/fp16 overflow.
         model_kwargs["attn_implementation"] = "eager"
@@ -37,7 +37,9 @@ def load_model_and_tokenizer(model_id: str, device: str | None = None) -> tuple[
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
-    model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs).to(dev)
+    # Load straight onto the target device: `.from_pretrained(...).to(dev)` materializes a full
+    # CPU copy first, doubling peak memory on unified-memory APUs (~104 GB for gemma-4-26B-A4B).
+    model = AutoModelForCausalLM.from_pretrained(model_id, device_map=dev, **model_kwargs)
     model.eval()
     return model, tokenizer
 
@@ -77,6 +79,47 @@ def get_hidden_size(model: Any) -> int:
             if val is not None:
                 return int(val)
     raise ValueError("Could not determine model hidden size from config.")
+
+
+def _text_config(config: Any) -> Any:
+    getter = getattr(config, "get_text_config", None)
+    if callable(getter):
+        return getter()
+    return getattr(config, "text_config", None) or config
+
+
+def kv_dead_from_layer(num_layers: int, num_kv_shared_layers: int | None) -> int | None:
+    """First layer whose output swap cannot reach later tokens under cross-layer KV sharing.
+
+    KV-shared layers reuse K/V stored by the last non-shared layer of each attention type,
+    and that K/V is computed from the store layer's *input*. A residual swap at the output of
+    layer ``first_shared - 1`` (or later) is therefore never attended to by any later token.
+    """
+    if not num_kv_shared_layers:
+        return None
+    first_shared = num_layers - int(num_kv_shared_layers)
+    if first_shared < 1:
+        return None
+    return first_shared - 1
+
+
+def describe_text_arch(config: Any) -> dict[str, Any]:
+    """Summarize text-decoder features that can confound residual swaps (PLE, MoE, KV sharing)."""
+    cfg = _text_config(config)
+    num_layers = int(cfg.num_hidden_layers)
+    num_kv_shared = int(getattr(cfg, "num_kv_shared_layers", 0) or 0)
+    dead_from = kv_dead_from_layer(num_layers, num_kv_shared)
+    return {
+        "model_type": getattr(cfg, "model_type", None),
+        "num_layers": num_layers,
+        "has_ple": bool(getattr(cfg, "hidden_size_per_layer_input", 0) or 0),
+        "has_moe": bool(getattr(cfg, "enable_moe_block", False)),
+        "num_experts": getattr(cfg, "num_experts", None),
+        "top_k_experts": getattr(cfg, "top_k_experts", None),
+        "num_kv_shared_layers": num_kv_shared,
+        "first_kv_shared_layer": (num_layers - num_kv_shared) if num_kv_shared else None,
+        "kv_dead_from_layer": dead_from,
+    }
 
 
 def shifted_positions(
@@ -121,6 +164,83 @@ def make_residual_swap_hook(
         return modified
 
     return hook
+
+
+def make_capture_hook(positions: torch.Tensor, sink: list[torch.Tensor]) -> Callable[[Any, Any, Any], None]:
+    """Create a forward hook that records the layer output at one position per batch row."""
+
+    def hook(_module: Any, _inputs: Any, output: Any) -> None:
+        hidden = output[0] if isinstance(output, tuple) else output
+        batch_idx = torch.arange(hidden.shape[0], device=hidden.device)
+        pos = positions.to(device=hidden.device, dtype=torch.long)
+        sink.append(hidden[batch_idx, pos, :].detach())
+
+    return hook
+
+
+def make_per_layer_input_mask_hook(
+    positions: torch.Tensor,
+) -> Callable[[Any, tuple, dict], tuple[tuple, dict] | None]:
+    """Create a ``forward_pre_hook(with_kwargs=True)`` zeroing PLE inputs once on prefill.
+
+    Gemma-4 decoder layers receive ``per_layer_input`` (positional arg 1 or keyword), which
+    re-injects the original token's per-layer embedding. Zeroing it at the swapped position
+    tests whether that re-injection resists a residual swap. Later (decode) calls are no-ops.
+    """
+    did_fire = False
+
+    def hook(_module: Any, args: tuple, kwargs: dict) -> tuple[tuple, dict] | None:
+        nonlocal did_fire
+        if did_fire:
+            return None
+        did_fire = True
+
+        in_kwargs = kwargs.get("per_layer_input") is not None
+        if in_kwargs:
+            ple = kwargs["per_layer_input"]
+        elif len(args) > 1 and args[1] is not None:
+            ple = args[1]
+        else:
+            return None
+
+        masked = ple.clone()
+        batch_idx = torch.arange(masked.shape[0], device=masked.device)
+        pos = positions.to(device=masked.device, dtype=torch.long)
+        masked[batch_idx, pos] = 0
+        if in_kwargs:
+            return args, {**kwargs, "per_layer_input": masked}
+        return (args[0], masked, *args[2:]), kwargs
+
+    return hook
+
+
+def make_router_capture_hook(
+    positions: torch.Tensor, seq_len: int, sink: list[torch.Tensor]
+) -> Callable[[Any, Any, Any], None]:
+    """Record a router's top-k expert indices at one position per batch row.
+
+    The router sees flattened ``(batch * seq_len, d)`` tokens and returns
+    ``(probs, top_k_weights, top_k_index)``.
+    """
+
+    def hook(_module: Any, _inputs: Any, output: Any) -> None:
+        top_k_index = output[-1]
+        pos = positions.to(device=top_k_index.device, dtype=torch.long)
+        flat = torch.arange(pos.shape[0], device=pos.device) * seq_len + pos
+        sink.append(top_k_index[flat].detach().cpu())
+
+    return hook
+
+
+def mean_topk_jaccard(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean Jaccard overlap between top-k expert sets; ``a``/``b`` shaped ``(..., k)``."""
+    if a.shape != b.shape:
+        raise ValueError(f"Shape mismatch: {a.shape} vs {b.shape}")
+    if a.size == 0:
+        return float("nan")
+    k = a.shape[-1]
+    inter = (a[..., :, None] == b[..., None, :]).any(axis=-1).sum(axis=-1)
+    return float(np.mean(inter / (2 * k - inter)))
 
 
 def target_first_token_id(tokenizer: Any, target_true: str) -> int:
@@ -213,7 +333,11 @@ def extract_subject_keys(
     layers: list[int],
     batch_size: int = 16,
 ) -> dict[int, np.ndarray]:
-    """Extract post-layer residual hidden states at the last subject token."""
+    """Extract decoder-layer outputs at the last subject token via forward hooks.
+
+    Hooks capture exactly the tensor ``make_residual_swap_hook`` overwrites, including the
+    last layer (``hidden_states[-1]`` would instead be the post-final-norm output).
+    """
     hidden_size = get_hidden_size(model)
 
     if not records:
@@ -223,6 +347,7 @@ def extract_subject_keys(
     out = {layer: np.empty((len(records), int(hidden_size)), dtype=np.float32) for layer in layers}
 
     device = next(model.parameters()).device
+    decoder_layers = get_decoder_layers(model)
     orig_side = tokenizer.padding_side
     try:
         tokenizer.padding_side = "right"
@@ -231,14 +356,23 @@ def extract_subject_keys(
             batch_prompts = [r.prompt for r in records[start:end]]
             enc = tokenizer(batch_prompts, padding=True, return_tensors="pt").to(device)
             pos = torch.tensor(raw_positions[start:end], dtype=torch.long, device=device)
-            batch_idx = torch.arange(end - start, device=device)
 
-            with torch.inference_mode():
-                outputs = model(**enc, output_hidden_states=True, use_cache=False)
+            sinks: dict[int, list[torch.Tensor]] = {layer: [] for layer in layers}
+            handles = [
+                decoder_layers[layer].register_forward_hook(make_capture_hook(pos, sinks[layer]))
+                for layer in layers
+            ]
+            try:
+                with torch.inference_mode():
+                    model(**enc, use_cache=False)
+            finally:
+                for handle in handles:
+                    handle.remove()
 
             for layer in layers:
-                vecs = outputs.hidden_states[layer + 1][batch_idx, pos, :]
-                out[layer][start:end] = vecs.float().cpu().numpy()
+                if len(sinks[layer]) != 1:
+                    raise RuntimeError(f"Layer {layer} fired {len(sinks[layer])} times (expected 1).")
+                out[layer][start:end] = sinks[layer][0].float().cpu().numpy()
     finally:
         tokenizer.padding_side = orig_side
 
@@ -312,17 +446,21 @@ def evaluate_swaps_exact(
     batch_size: int = 16,
     max_new_tokens: int = 5,
     max_examples: int = 25,
+    mask_ple: bool = False,
 ) -> dict[str, Any]:
     """Measure greedy multi-token exact-prefix and first-token swap transfer accuracy.
 
     ``mapped_donor_keys`` must have shape ``(n_split_records, d_recipient)`` and is
-    indexed by ``pair.donor_idx``.
+    indexed by ``pair.donor_idx``. With ``mask_ple``, per-layer-embedding inputs at the
+    swapped position are zeroed in every layer after ``recipient_layer``.
     """
     if not swap_pairs:
         return {"first_token_acc": 0.0, "exact_prefix_acc": 0.0, "n_pairs": 0, "examples": []}
 
     device = next(model.parameters()).device
-    target_layer = get_decoder_layers(model)[recipient_layer]
+    decoder_layers = get_decoder_layers(model)
+    target_layer = decoder_layers[recipient_layer]
+    later_layers = list(decoder_layers)[recipient_layer + 1 :] if mask_ple else []
     raw_positions = [
         find_last_subject_token(p.recipient_prompt, p.recipient_subject, tokenizer)
         for p in swap_pairs
@@ -350,7 +488,13 @@ def evaluate_swaps_exact(
                 np.stack([mapped_donor_keys[p.donor_idx] for p in batch_pairs])
             )
 
-            handle = target_layer.register_forward_hook(make_residual_swap_hook(pos, vecs))
+            handles = [target_layer.register_forward_hook(make_residual_swap_hook(pos, vecs))]
+            handles += [
+                layer.register_forward_pre_hook(
+                    make_per_layer_input_mask_hook(pos), with_kwargs=True
+                )
+                for layer in later_layers
+            ]
             try:
                 with torch.inference_mode():
                     gen_ids = model.generate(
@@ -361,7 +505,8 @@ def evaluate_swaps_exact(
                         pad_token_id=tokenizer.pad_token_id,
                     )
             finally:
-                handle.remove()
+                for handle in handles:
+                    handle.remove()
 
             for row_idx, pair in enumerate(batch_pairs):
                 cont_ids = gen_ids[row_idx, prompt_len:]
@@ -396,3 +541,73 @@ def evaluate_swaps_exact(
         "n_pairs": n_pairs,
         "examples": examples,
     }
+
+
+def collect_subject_routing(
+    model: Any,
+    tokenizer: Any,
+    swap_pairs: list[SwapPair],
+    mapped_donor_keys: np.ndarray | None,
+    recipient_layer: int,
+    batch_size: int = 16,
+) -> np.ndarray:
+    """Top-k expert indices at the swapped subject position in every MoE layer after the swap.
+
+    Returns ``(n_pairs, n_later_moe_layers, k)``. With ``mapped_donor_keys=None`` no swap is
+    applied, giving the recipient's native routing for its own subject.
+    """
+    device = next(model.parameters()).device
+    decoder_layers = get_decoder_layers(model)
+    routers = [
+        layer.router
+        for layer in list(decoder_layers)[recipient_layer + 1 :]
+        if getattr(layer, "router", None) is not None
+    ]
+    top_k = int(getattr(_text_config(model.config), "top_k_experts", 0) or 0)
+    if not swap_pairs or not routers:
+        return np.empty((len(swap_pairs), 0, top_k), dtype=np.int64)
+
+    target_layer = decoder_layers[recipient_layer]
+    raw_positions = [
+        find_last_subject_token(p.recipient_prompt, p.recipient_subject, tokenizer)
+        for p in swap_pairs
+    ]
+
+    batches: list[np.ndarray] = []
+    orig_side = tokenizer.padding_side
+    try:
+        tokenizer.padding_side = "right"
+        for start in range(0, len(swap_pairs), batch_size):
+            end = min(start + batch_size, len(swap_pairs))
+            batch_pairs = swap_pairs[start:end]
+            enc = tokenizer(
+                [p.recipient_prompt for p in batch_pairs], padding=True, return_tensors="pt"
+            ).to(device)
+            seq_len = enc["input_ids"].shape[1]
+            pos = shifted_positions(raw_positions[start:end], enc["attention_mask"], "right")
+
+            sinks: list[list[torch.Tensor]] = [[] for _ in routers]
+            handles = [
+                router.register_forward_hook(make_router_capture_hook(pos, seq_len, sink))
+                for router, sink in zip(routers, sinks, strict=True)
+            ]
+            if mapped_donor_keys is not None:
+                vecs = torch.from_numpy(
+                    np.stack([mapped_donor_keys[p.donor_idx] for p in batch_pairs])
+                )
+                handles.append(
+                    target_layer.register_forward_hook(make_residual_swap_hook(pos, vecs))
+                )
+            try:
+                with torch.inference_mode():
+                    model(**enc, use_cache=False)
+            finally:
+                for handle in handles:
+                    handle.remove()
+
+            # (n_layers, batch, k) -> (batch, n_layers, k)
+            batches.append(torch.stack([sink[0] for sink in sinks]).permute(1, 0, 2).numpy())
+    finally:
+        tokenizer.padding_side = orig_side
+
+    return np.concatenate(batches, axis=0)
