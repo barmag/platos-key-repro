@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+artifacts/
+outputs/
+data/
+*.npz
+*.npy
+*.pt
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
