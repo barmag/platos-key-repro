@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import torch
 import torch.nn as nn
 
@@ -11,7 +13,12 @@ from platos_key.data import (
     find_last_subject_token,
     split_by_subject,
 )
-from platos_key.modeling import make_residual_swap_hook, shifted_positions
+from platos_key.modeling import (
+    get_decoder_layers,
+    get_hidden_size,
+    make_residual_swap_hook,
+    shifted_positions,
+)
 
 
 class _MockOffsetTokenizer:
@@ -128,3 +135,20 @@ def test_swap_hook_tuple_tensor_and_kv_cache_safety() -> None:
             assert torch.allclose(hidden2, decode_in)
         finally:
             handle.remove()
+
+
+def test_multimodal_wrapper_layer_and_hidden_size_resolution() -> None:
+    fake_layers = ["L0", "L1"]
+    mm_wrapper = SimpleNamespace(
+        model=SimpleNamespace(language_model=SimpleNamespace(layers=fake_layers)),
+        config=SimpleNamespace(text_config=SimpleNamespace(hidden_size=3840)),
+    )
+    assert get_decoder_layers(mm_wrapper) is fake_layers
+    assert get_hidden_size(mm_wrapper) == 3840
+
+    std_model = SimpleNamespace(
+        model=SimpleNamespace(layers=fake_layers),
+        config=SimpleNamespace(hidden_size=2048),
+    )
+    assert get_decoder_layers(std_model) is fake_layers
+    assert get_hidden_size(std_model) == 2048

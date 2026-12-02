@@ -31,7 +31,7 @@ def _validate_pair_matrices(z_a: np.ndarray, z_b: np.ndarray) -> tuple[np.ndarra
     return arr_a, arr_b
 
 
-def fit_procrustes(z_a: np.ndarray, z_b: np.ndarray) -> ProcrustesMap:
+def fit_procrustes(z_a: np.ndarray, z_b: np.ndarray, *, fast_svd: bool = False) -> ProcrustesMap:
     """Fit centered orthogonal Procrustes rotation and global Frobenius scale.
 
     Parameters
@@ -40,6 +40,8 @@ def fit_procrustes(z_a: np.ndarray, z_b: np.ndarray) -> ProcrustesMap:
         Donor key matrix of shape ``(N, d_a)``.
     z_b:
         Recipient key matrix of shape ``(N, d_b)``.
+    fast_svd:
+        Use CPU ``torch.linalg.svd`` in float32 for faster validation sweeps.
     """
     arr_a, arr_b = _validate_pair_matrices(z_a, z_b)
     n_samples, d_a = arr_a.shape
@@ -64,9 +66,18 @@ def fit_procrustes(z_a: np.ndarray, z_b: np.ndarray) -> ProcrustesMap:
 
     # Paper convention uses column-oriented matrices Z_B_tilde @ Z_A_tilde.T.
     # For row-oriented (N, d) arrays this equals zb_c.T @ za_c with shape (d_b, d_a).
-    cross_cov = zb_c.T @ za_c
-    u, _, vt = np.linalg.svd(cross_cov, full_matrices=False)
-    rotation = u @ vt
+    if fast_svd:
+        import torch
+
+        cross_cov_t = torch.from_numpy(zb_c.astype(np.float32)).T @ torch.from_numpy(
+            za_c.astype(np.float32)
+        )
+        u_t, _, vt_t = torch.linalg.svd(cross_cov_t, full_matrices=False)
+        rotation = (u_t @ vt_t).numpy().astype(np.float64)
+    else:
+        cross_cov = zb_c.T @ za_c
+        u, _, vt = np.linalg.svd(cross_cov, full_matrices=False)
+        rotation = u @ vt
     scale = norm_b / norm_a
 
     return ProcrustesMap(

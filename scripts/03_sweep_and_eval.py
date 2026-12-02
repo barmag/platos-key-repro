@@ -85,7 +85,7 @@ def _evaluate_direction(
     for i, l_src in enumerate(tqdm(src_layers, desc="Layer sweep")):
         train_src = src_npz[f"train_L{l_src}"]
         for j, l_dst in enumerate(dst_layers):
-            pmap = fit_procrustes(train_src, dst_npz[f"train_L{l_dst}"])
+            pmap = fit_procrustes(train_src, dst_npz[f"train_L{l_dst}"], fast_svd=True)
             mapped_val = apply_procrustes(pmap, val_src[l_src])
             transfer_mat[i, j] = evaluate_swaps_fast(
                 dst_model, dst_tok, val_pairs, mapped_val, l_dst, batch_size=batch_size

@@ -101,3 +101,18 @@ def test_controls_break_alignment_while_preserving_orthogonality() -> None:
     assert err_true < 1e-12
     assert err_rand > 1.0
     assert err_shuf > 1.0
+
+
+@pytest.mark.parametrize(("d_a", "d_b", "n_samples"), [(48, 48, 200), (48, 80, 250), (80, 48, 250)])
+def test_fast_svd_matches_exact_procrustes(d_a: int, d_b: int, n_samples: int) -> None:
+    rng = np.random.default_rng(77)
+    z_a = rng.standard_normal((n_samples, d_a))
+    true_r = _random_orthonormal(d_b, d_a, rng)
+    z_b = -0.2 + 1.7 * (z_a @ true_r.T)
+
+    exact = fit_procrustes(z_a, z_b, fast_svd=False)
+    fast = fit_procrustes(z_a, z_b, fast_svd=True)
+
+    assert np.isclose(fast.scale, exact.scale, rtol=1e-5)
+    assert np.allclose(fast.R, exact.R, atol=1e-4)
+    assert np.allclose(apply_procrustes(fast, z_a), apply_procrustes(exact, z_a), atol=1e-4)

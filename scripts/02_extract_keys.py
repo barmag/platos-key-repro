@@ -34,6 +34,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--donor-id", default=DEFAULT_DONOR_ID)
     parser.add_argument("--recipient-id", default=DEFAULT_RECIPIENT_ID)
     parser.add_argument("--layer-stride", type=int, default=2)
+    parser.add_argument("--donor-layer-stride", type=int, default=None)
+    parser.add_argument("--recipient-layer-stride", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--device", default=None)
     parser.add_argument("--output-dir", type=Path, default=Path("artifacts"))
@@ -80,11 +82,15 @@ def _extract_and_save(
 def main() -> None:
     args = parse_args()
     splits = load_splits_json(args.facts_path)
+    donor_stride = args.donor_layer_stride if args.donor_layer_stride is not None else args.layer_stride
+    recipient_stride = (
+        args.recipient_layer_stride if args.recipient_layer_stride is not None else args.layer_stride
+    )
     _extract_and_save(
         role="donor",
         model_id=args.donor_id,
         splits=splits,
-        layer_stride=args.layer_stride,
+        layer_stride=donor_stride,
         batch_size=args.batch_size,
         device=args.device,
         output_dir=args.output_dir,
@@ -93,7 +99,7 @@ def main() -> None:
         role="recipient",
         model_id=args.recipient_id,
         splits=splits,
-        layer_stride=args.layer_stride,
+        layer_stride=recipient_stride,
         batch_size=args.batch_size,
         device=args.device,
         output_dir=args.output_dir,

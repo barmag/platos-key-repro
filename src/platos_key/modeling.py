@@ -42,13 +42,41 @@ def load_model_and_tokenizer(model_id: str, device: str | None = None) -> tuple[
     return model, tokenizer
 
 
+def _attr_path(obj: Any, *attrs: str) -> Any:
+    cur = obj
+    for attr in attrs:
+        cur = getattr(cur, attr, None)
+        if cur is None:
+            return None
+    return cur
+
+
 def get_decoder_layers(model: Any) -> Any:
     """Locate transformer decoder block list across supported causal LM architectures."""
-    if hasattr(model, "model") and hasattr(model.model, "layers"):
-        return model.model.layers
-    if hasattr(model, "transformer") and hasattr(model.transformer, "h"):
-        return model.transformer.h
+    for path in (
+        ("model", "layers"),
+        ("model", "language_model", "layers"),
+        ("language_model", "model", "layers"),
+        ("language_model", "layers"),
+        ("transformer", "h"),
+    ):
+        layers = _attr_path(model, *path)
+        if layers is not None:
+            return layers
     raise ValueError(f"Unsupported model architecture for layer hooks: {type(model).__name__}")
+
+
+def get_hidden_size(model: Any) -> int:
+    """Resolve text decoder hidden size across standard and multimodal wrapper configs."""
+    text_cfg = getattr(model.config, "text_config", None)
+    for cfg in (text_cfg, model.config):
+        if cfg is None:
+            continue
+        for attr in ("hidden_size", "n_embd"):
+            val = getattr(cfg, attr, None)
+            if val is not None:
+                return int(val)
+    raise ValueError("Could not determine model hidden size from config.")
 
 
 def shifted_positions(
@@ -186,9 +214,7 @@ def extract_subject_keys(
     batch_size: int = 16,
 ) -> dict[int, np.ndarray]:
     """Extract post-layer residual hidden states at the last subject token."""
-    hidden_size = getattr(model.config, "hidden_size", None) or getattr(model.config, "n_embd", None)
-    if hidden_size is None:
-        raise ValueError("Could not determine model hidden size from config.")
+    hidden_size = get_hidden_size(model)
 
     if not records:
         return {layer: np.empty((0, int(hidden_size)), dtype=np.float32) for layer in layers}
