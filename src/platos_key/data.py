@@ -97,6 +97,18 @@ def find_last_subject_token(prompt: str, subject: str, tokenizer: Any) -> int:
     return int(matching_indices[-1])
 
 
+def filter_alignable(records: list[FactRecord], tokenizer: Any) -> list[FactRecord]:
+    """Keep records whose subject maps to at least one prompt token under ``tokenizer``."""
+    kept: list[FactRecord] = []
+    for rec in records:
+        try:
+            find_last_subject_token(rec.prompt, rec.subject, tokenizer)
+        except ValueError:
+            continue
+        kept.append(rec)
+    return kept
+
+
 def split_by_subject(
     records: list[FactRecord],
     train_frac: float = 0.75,
@@ -201,4 +213,63 @@ def load_splits_json(path: Path) -> dict[str, list[FactRecord]]:
     return {
         split: [FactRecord(**item) for item in items]
         for split, items in raw.items()
+    }
+
+
+def _fact_key(subject: str, relation_id: str, target: str) -> tuple[str, str, str]:
+    return (subject.strip().lower(), relation_id, target.strip().lower())
+
+
+@dataclass
+class ParaphraseIndex:
+    """Paraphrase prompts from the original CounterFact, keyed by (subject, relation, answer)."""
+
+    table: dict[tuple[str, str, str], list[str]]
+
+    def lookup(self, rec: FactRecord) -> list[str]:
+        return list(self.table.get(_fact_key(rec.subject, rec.relation_id, rec.target_true), []))
+
+
+def build_paraphrase_index(rows: Any) -> ParaphraseIndex:
+    """Index ``azhx/counterfact``-style rows (``requested_rewrite`` + ``paraphrase_prompts``)."""
+    table: dict[tuple[str, str, str], list[str]] = {}
+    for row in rows:
+        rw = row["requested_rewrite"]
+        key = _fact_key(str(rw["subject"]), str(rw["relation_id"]), str(rw["target_true"]["str"]))
+        table.setdefault(key, []).extend(str(p) for p in row["paraphrase_prompts"])
+    return ParaphraseIndex(table)
+
+
+def load_counterfact_paraphrases() -> ParaphraseIndex:
+    """Load paraphrase prompts from the original CounterFact release (train + test splits)."""
+    dataset = load_dataset("azhx/counterfact")
+    rows = [row for split in ("train", "test") for row in dataset[split]]
+    return build_paraphrase_index(rows)
+
+
+def save_dark_facts_json(
+    path: Path,
+    candidates: dict[str, list[FactRecord]],
+    paraphrases: dict[int, list[str]],
+    summary: dict[str, Any],
+) -> None:
+    """Persist per-direction dark-memory candidates, their paraphrases, and a summary."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "summary": summary,
+        "candidates": {d: [asdict(r) for r in recs] for d, recs in candidates.items()},
+        "paraphrases": {str(fid): prompts for fid, prompts in paraphrases.items()},
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def load_dark_facts_json(path: Path) -> dict[str, Any]:
+    """Load the output of :func:`save_dark_facts_json`."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "summary": raw["summary"],
+        "candidates": {
+            d: [FactRecord(**item) for item in items] for d, items in raw["candidates"].items()
+        },
+        "paraphrases": {int(fid): prompts for fid, prompts in raw["paraphrases"].items()},
     }

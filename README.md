@@ -1,6 +1,6 @@
 # platos-key-repro
 
-Minimal reproduction of [Plato's Key (Hazy Research, 2026-11-25)](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key): closed-form orthogonal Procrustes rotation + global scale for cross-model factual key transfer across `google/gemma-2-2b` ↔ `Qwen/Qwen2.5-1.5B` (baseline PoC), `google/gemma-3-12b-pt` ↔ `Qwen/Qwen3-8B-Base` (Path 1 scaled run), and three Gemma 4 architectures (`gemma-4-12B` dense, `gemma-4-E4B` PLE + KV sharing, `gemma-4-26B-A4B` MoE) ↔ `Qwen/Qwen3-8B-Base` (Path 2), alongside self-swap ceiling, random/shuffled controls, and mutual nearest-neighbor (mKNN) layer selection.
+Minimal reproduction of [Plato's Key (Hazy Research, 2026-11-25)](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key): closed-form orthogonal Procrustes rotation + global scale for cross-model factual key transfer across `google/gemma-2-2b` ↔ `Qwen/Qwen2.5-1.5B` (baseline PoC), `google/gemma-3-12b-pt` ↔ `Qwen/Qwen3-8B-Base` (Path 1 scaled run), and three Gemma 4 architectures (`gemma-4-12B` dense, `gemma-4-E4B` PLE + KV sharing, `gemma-4-26B-A4B` MoE) ↔ `Qwen/Qwen3-8B-Base` (Path 2), alongside self-swap ceiling, random/shuffled controls, and mutual nearest-neighbor (mKNN) layer selection. A [dark-memory experiment](#dark-memories-path-1) on the Path 1 pair tests whether a rotated key makes the recipient recall facts it misses on its own.
 
 ## Results Summary (Held-Out Test Exact Prefix Accuracy)
 
@@ -127,6 +127,26 @@ Step 3 detects recipient architecture features automatically, and `results.json`
 - **PLE** (`has_ple`): adds the conditions `rotated_best_ple_masked` and `self_swap_ple_masked`.
 - **MoE** (`has_moe`): adds `routing_jaccard_vs_self_swap`.
 
+### Dark Memories (steps 4–5, after steps 1–3 for a pair)
+
+```bash
+export HSA_OVERRIDE_GFX_VERSION=11.0.0
+OUT=artifacts/gemma3-12b_qwen3-8b
+
+# 4. Full recall pass of both models over CounterFact; keep facts one recalls and the other
+#    misses, with subjects unseen in the Procrustes fit (capped at --max-dark per direction)
+uv run --no-sync python scripts/04_find_dark_facts.py --facts-path $OUT/shared_facts.json \
+  --donor-id google/gemma-3-12b-pt --recipient-id Qwen/Qwen3-8B-Base --max-dark 2000
+
+# 5. Qualification checks (few-shot / paraphrase / rank) and own-prompt swaps at the step-3 layers
+uv run --no-sync python scripts/05_eval_dark_memories.py --artifacts-dir $OUT \
+  --donor-id google/gemma-3-12b-pt --recipient-id Qwen/Qwen3-8B-Base
+
+uv run --no-sync jupyter lab notebooks/03_dark_memories.ipynb
+```
+
+Step 4 writes `dark_facts.json`. Step 5 writes `dark_results.json` (aggregates and one row per fact) and `dark_keys.npz` (the swap keys, used by the notebook's live demo). Paraphrases come from the original CounterFact release (`azhx/counterfact`).
+
 ## Path 2 Findings — Gemma 4
 
 All three pairs use `Qwen/Qwen3-8B-Base` as partner, the same as Path 1, so Gemma-3 → Gemma-4 differences are not confounded by a partner change. Details and plots are in `notebooks/02_gemma4_path2.ipynb`.
@@ -150,11 +170,27 @@ All three pairs use `Qwen/Qwen3-8B-Base` as partner, the same as Path 1, so Gemm
 - `google/gemma-4-31B` (~62 GB `bfloat16`): a dense-scaling point beyond 12B.
 - `google/gemma-4-E2B`: same PLE + KV-sharing design, with the dead zone from L14 (40% depth). It should shrink the usable window further.
 
+## Dark Memories (Path 1)
+
+Plato's Key §3 calls a fact a *dark memory* when the donor recalls it, the recipient misses it, and the recipient still stores it. A miss qualifies if the recipient passes at least one of three checks: it answers after 3 solved same-relation examples, it answers either CounterFact paraphrase, or it ranks the correct answer first among up to 50 same-relation answers. The swap replaces the recipient's own last-subject-token state, on its own prompt, with the donor's rotated key, at the layers step 3 picked on shared validation facts. The paper reports that 56% of misses qualify, that the rotated key recovers 18% of them, and that no control recovers more than 1.1%. We also report misses that fail every check (*unqualified*): recovering those would mean transferring a fact the recipient shows no sign of storing. Design: [`docs/superpowers/specs/2026-12-03-dark-memories-design.md`](docs/superpowers/specs/2026-12-03-dark-memories-design.md). Charts, examples and a live demo: `notebooks/03_dark_memories.ipynb`.
+
+| Direction (swap layers) | Misses | Qualified (few-shot / paraphrase / rank) | Rotated: qualified | Rotated: unqualified | Own key (no swap) | Random / Shuffled / Wrong-subject |
+|---|---:|---|---:|---:|---:|---:|
+| `Qwen3-8B-Base` → `gemma-3-12b-pt` (L30 → L12) | 912 | 96.3% (75.7 / 50.4 / 91.1) | **23.5%** (206/878) | 26.5% (9/34) | 1.3% | 12.5% / 10.7% / 8.8% |
+| `gemma-3-12b-pt` → `Qwen3-8B-Base` (L20 → L18) | 1,636 | 82.4% (60.5 / 34.8 / 75.0) | **11.9%** (160/1,348) | **9.7%** (28/288) | 0.6% | 4.8% / 5.1% / 4.5% |
+
+*(Exact-prefix accuracy. Controls are over all misses. Wilson 95% intervals are in `dark_results.json` and the notebook. Misses are every CounterFact fact the donor recalls and the recipient misses, minus subjects in the shared train/val splits. Both directions came in under the 2,000 cap.)*
+
+- **The rotated key recovers misses in both directions, above every control.** The asymmetry matches the main experiment: transfer into Gemma-3 is stronger. Qwen3 → Gemma-3 recovers 23.5% of qualified dark memories, above the paper's 18%. Gemma-3 → Qwen3 recovers 11.9%. In both directions, dark-memory recovery over all misses is about 60% of the same rotation's shared-test transfer (23.6% vs 40.1%; 11.5% vs 18.5%).
+- **The controls are not near zero, unlike the paper's ≤1.1%.** In both directions, random, shuffled and wrong-subject keys recover between 4.5% and 12.5% of all misses. The recipient keeps its own prompt, so disturbing its last subject token can tip a near-miss over. For example, "In Nykarleby, the language spoken is" gives Finnish with the own key, but Swedish with the rotated, random *and* wrong-subject keys, and Qwen3 ranks Swedish second. Answers written inside the subject name ("BMW 326, produced by", 34% of Qwen3 → Gemma-3 misses) don't explain this: the controls are just as high on the other facts. So the comparison that matters is rotated *minus* controls. Over all misses, the rotated key beats the strongest control by 6.4 points in Gemma-3 → Qwen3 (11.5% vs 5.1%) and by 11.1 points in Qwen3 → Gemma-3 (23.6% vs 12.5%).
+- **Evidence of real injection, in Gemma-3 → Qwen3.** For the 288 misses where Qwen3 fails all three checks, the rotated key recovers 9.7% (CI 6.8–13.7%). Every control recovers 1.7%, and the own key 0%. The rotated key still recovers about 10% where Qwen3 ranks the correct answer only 4th–10th among same-relation answers (controls 1.1%). In those cases the recipient's own top answer is a different, wrong one, and the rotated key replaces it: Dresden → Munich (Theobald Boehm), New York → Amsterdam (Jacob Boreel), Belgium → France (Guy Mollet). Qwen3 → Gemma-3 has only 34 unqualified misses (26.5%, CI 14.6–43.1%), too few to conclude anything.
+- **Our qualification rate (82% / 96%) is much higher than the paper's 56%.** The strict exact-prefix recall check counts phrasing failures as misses ("the German company BMW", "the Philippines"), and the few-shot and rank checks then qualify them. The rank check is also easy for small relations: 168 misses in Gemma-3 → Qwen3 and 87 in Qwen3 → Gemma-3 have fewer than 10 candidate answers. The unqualified group is therefore small and conservative.
+- **The recall check reproduces step 1.** Rerunning it over all of CounterFact gives 2,959 facts both models recall, which include 2,955 of the 2,959 step-1 shared facts. The own-key baseline (0.6% / 1.3%) shows how often the generation path disagrees with the recall check on borderline facts.
+
 ## Next Steps
 
 ### Additional Follow-Up Experiments
 - **Unseen-relation (zero-shot) holdout:** Hold out entire `relation_id` groups from Procrustes fitting to verify that the learned rotation is relation-agnostic rather than relation-specific.
-- **"Dark memories" (knowledge injection):** Fit Procrustes on shared recalled facts, then evaluate on facts recalled by the donor but missed by the recipient.
 - **3-model chaining ($A \to B \to C$):** Test transitive composition of Procrustes maps across three model families (e.g., `Qwen3` → `Gemma-3` → `Llama-3.1`/`Mistral`/`CohereLabs/tiny-aya-base`).
 - **Base ↔ Instruct & quantization ablations:** Test whether SFT/RLHF or 4-bit quantization preserves the Platonic key geometry.
 

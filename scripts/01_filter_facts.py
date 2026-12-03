@@ -12,7 +12,7 @@ import torch
 
 from platos_key.data import (
     FactRecord,
-    find_last_subject_token,
+    filter_alignable,
     load_counterfact,
     save_splits_json,
     split_by_subject,
@@ -23,17 +23,6 @@ from platos_key.modeling import (
     check_recalled_mask,
     load_model_and_tokenizer,
 )
-
-
-def _filter_alignable(records: list[FactRecord], tokenizer) -> list[FactRecord]:
-    kept: list[FactRecord] = []
-    for rec in records:
-        try:
-            find_last_subject_token(rec.prompt, rec.subject, tokenizer)
-        except ValueError:
-            continue
-        kept.append(rec)
-    return kept
 
 
 def _drop_singleton_relations(records: list[FactRecord]) -> list[FactRecord]:
@@ -65,7 +54,7 @@ def main() -> None:
 
     print(f"Checking donor recall: {args.donor_id}")
     donor_model, donor_tok = load_model_and_tokenizer(args.donor_id, device=args.device)
-    records = _filter_alignable(records, donor_tok)
+    records = filter_alignable(records, donor_tok)
     donor_mask = check_recalled_mask(donor_model, donor_tok, records, batch_size=args.batch_size)
     donor_recalled = [rec for rec, ok in zip(records, donor_mask, strict=True) if ok]
     print(f"Donor recalled: {len(donor_recalled)} / {len(records)}")
@@ -77,7 +66,7 @@ def main() -> None:
 
     print(f"Checking recipient recall: {args.recipient_id}")
     rec_model, rec_tok = load_model_and_tokenizer(args.recipient_id, device=args.device)
-    donor_recalled = _filter_alignable(donor_recalled, rec_tok)
+    donor_recalled = filter_alignable(donor_recalled, rec_tok)
     rec_mask = check_recalled_mask(rec_model, rec_tok, donor_recalled, batch_size=args.batch_size)
     shared = [rec for rec, ok in zip(donor_recalled, rec_mask, strict=True) if ok]
     print(f"Shared recalled before relation check: {len(shared)}")

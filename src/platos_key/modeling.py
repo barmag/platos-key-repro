@@ -10,6 +10,7 @@ import torch
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from platos_key.dark import rank_of_first
 from platos_key.data import FactRecord, SwapPair, find_last_subject_token
 
 DEFAULT_DONOR_ID = "google/gemma-2-2b"
@@ -447,12 +448,15 @@ def evaluate_swaps_exact(
     max_new_tokens: int = 5,
     max_examples: int = 25,
     mask_ple: bool = False,
+    return_per_pair: bool = False,
 ) -> dict[str, Any]:
     """Measure greedy multi-token exact-prefix and first-token swap transfer accuracy.
 
     ``mapped_donor_keys`` must have shape ``(n_split_records, d_recipient)`` and is
     indexed by ``pair.donor_idx``. With ``mask_ple``, per-layer-embedding inputs at the
-    swapped position are zeroed in every layer after ``recipient_layer``.
+    swapped position are zeroed in every layer after ``recipient_layer``. With
+    ``return_per_pair``, the result also holds ``per_pair``: one
+    ``{"exact", "first", "generated"}`` entry per pair, in order.
     """
     if not swap_pairs:
         return {"first_token_acc": 0.0, "exact_prefix_acc": 0.0, "n_pairs": 0, "examples": []}
@@ -470,6 +474,7 @@ def evaluate_swaps_exact(
     first_correct = 0
     exact_correct = 0
     examples: list[dict[str, Any]] = []
+    per_pair: list[dict[str, Any]] = []
     orig_side = tokenizer.padding_side
 
     try:
@@ -517,6 +522,14 @@ def evaluate_swaps_exact(
 
                 first_correct += int(first_tok_match)
                 exact_correct += int(exact_match)
+                if return_per_pair:
+                    per_pair.append(
+                        {
+                            "exact": bool(exact_match),
+                            "first": bool(first_tok_match),
+                            "generated": cont_text.strip(),
+                        }
+                    )
 
                 if len(examples) < max_examples:
                     examples.append(
@@ -535,12 +548,119 @@ def evaluate_swaps_exact(
         tokenizer.padding_side = orig_side
 
     n_pairs = len(swap_pairs)
-    return {
+    result: dict[str, Any] = {
         "first_token_acc": first_correct / n_pairs,
         "exact_prefix_acc": exact_correct / n_pairs,
         "n_pairs": n_pairs,
         "examples": examples,
     }
+    if return_per_pair:
+        result["per_pair"] = per_pair
+    return result
+
+
+def score_continuations(
+    model: Any,
+    prefix_ids: list[list[int]],
+    cont_ids: list[list[int]],
+    batch_size: int = 32,
+    pad_token_id: int = 0,
+) -> list[float]:
+    """Sum of log-probs of each ``cont_ids[i]`` following ``prefix_ids[i]``.
+
+    Sequences are right-padded, so padding never affects the scored positions.
+    """
+    if len(prefix_ids) != len(cont_ids):
+        raise ValueError("prefix_ids and cont_ids must have equal length.")
+    device = next(model.parameters()).device
+    scores: list[float] = []
+    for start in range(0, len(prefix_ids), batch_size):
+        prefixes = prefix_ids[start : start + batch_size]
+        conts = cont_ids[start : start + batch_size]
+        seqs = [list(p) + list(c) for p, c in zip(prefixes, conts, strict=True)]
+        max_len = max(len(s) for s in seqs)
+        ids = torch.full((len(seqs), max_len), pad_token_id, dtype=torch.long)
+        mask = torch.zeros((len(seqs), max_len), dtype=torch.long)
+        for row, seq in enumerate(seqs):
+            ids[row, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+            mask[row, : len(seq)] = 1
+        with torch.inference_mode():
+            logits = model(
+                input_ids=ids.to(device), attention_mask=mask.to(device), use_cache=False
+            ).logits
+        logp = torch.log_softmax(logits.float(), dim=-1)
+        for row, (prefix, cont) in enumerate(zip(prefixes, conts, strict=True)):
+            pos = torch.arange(len(prefix) - 1, len(prefix) - 1 + len(cont), device=logp.device)
+            tok = torch.tensor(cont, dtype=torch.long, device=logp.device)
+            scores.append(float(logp[row, pos, tok].sum().item()))
+    return scores
+
+
+def rank_correct_answer(
+    model: Any,
+    tokenizer: Any,
+    records: list[FactRecord],
+    candidates_per_record: list[list[str]],
+    batch_size: int = 32,
+) -> list[int]:
+    """1-based rank of the correct answer (``candidates[0]``) by summed answer log-prob.
+
+    Prompt and answer are tokenized separately and concatenated, so every candidate is
+    scored on the same prompt tokens.
+    """
+    prefixes: list[list[int]] = []
+    conts: list[list[int]] = []
+    owners: list[int] = []
+    for idx, (rec, cands) in enumerate(zip(records, candidates_per_record, strict=True)):
+        prefix = [int(x) for x in tokenizer(rec.prompt, add_special_tokens=True)["input_ids"]]
+        for cand in cands:
+            prefixes.append(prefix)
+            conts.append(_target_token_ids(tokenizer, cand))
+            owners.append(idx)
+
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    flat: list[float] = []
+    for start in tqdm(
+        range(0, len(prefixes), batch_size * 64), desc="Rank candidates", leave=False
+    ):
+        end = start + batch_size * 64
+        flat += score_continuations(
+            model, prefixes[start:end], conts[start:end], batch_size=batch_size, pad_token_id=pad_id
+        )
+
+    per_record: list[list[float]] = [[] for _ in records]
+    for owner, score in zip(owners, flat, strict=True):
+        per_record[owner].append(score)
+    return [rank_of_first(scores) for scores in per_record]
+
+
+def swap_next_token_topk(
+    model: Any,
+    tokenizer: Any,
+    prompt: str,
+    subject: str,
+    key: np.ndarray,
+    layer: int,
+    k: int = 5,
+) -> list[dict[str, Any]]:
+    """Top-``k`` next tokens after ``prompt`` with ``key`` swapped in at the last subject token."""
+    device = next(model.parameters()).device
+    enc = tokenizer(prompt, return_tensors="pt").to(device)
+    pos = torch.tensor([find_last_subject_token(prompt, subject, tokenizer)], device=device)
+    vec = torch.from_numpy(np.asarray(key, dtype=np.float32)[None, :])
+    target_layer = get_decoder_layers(model)[layer]
+    handle = target_layer.register_forward_hook(make_residual_swap_hook(pos, vec))
+    try:
+        with torch.inference_mode():
+            logits = model(**enc, use_cache=False).logits[0, -1]
+    finally:
+        handle.remove()
+    probs = torch.softmax(logits.float(), dim=-1)
+    top = torch.topk(probs, k)
+    return [
+        {"token_id": int(i), "token": tokenizer.decode([int(i)]), "prob": float(p)}
+        for p, i in zip(top.values.tolist(), top.indices.tolist(), strict=True)
+    ]
 
 
 def collect_subject_routing(
