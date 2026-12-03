@@ -12,6 +12,7 @@ from platos_key.holdout import (
     holdout_verdict,
     key_sees_relation,
     key_space_metrics,
+    load_aligned_keys,
     out_of_span_fraction,
     paired_bootstrap_diff,
     relation_id_folds,
@@ -275,3 +276,21 @@ def test_summarize_scheme_retention_and_verdict() -> None:
     assert res["paired_diff"][0]["diff"] == pytest.approx(0.04)
     assert set(res["by_key_sees_relation"]) == {"true", "false"}
     assert res["by_key_sees_relation"]["true"]["rotated_seen"]["n_per_repeat"] == 50
+
+
+# --- key loading --------------------------------------------------------------------------------
+
+
+def test_load_aligned_keys_rejects_row_mismatch_and_missing_layer() -> None:
+    npz = {
+        "train_L4": np.arange(6.0).reshape(3, 2),
+        "val_L4": np.full((1, 2), 10.0),
+        "test_L4": np.full((2, 2), 20.0),
+    }
+    out = load_aligned_keys(npz, {"train": 3, "val": 1, "test": 2}, layer=4)
+    assert out.shape == (6, 2)
+    assert np.array_equal(out[:3], npz["train_L4"]) and out[3, 0] == 10.0 and out[5, 0] == 20.0
+    with pytest.raises(ValueError, match="val"):
+        load_aligned_keys(npz, {"train": 3, "val": 2, "test": 2}, layer=4)
+    with pytest.raises(ValueError, match="L8"):
+        load_aligned_keys(npz, {"train": 3, "val": 1, "test": 2}, layer=8)

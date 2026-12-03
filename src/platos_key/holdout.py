@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -56,6 +56,25 @@ def relation_id_folds(
 def key_sees_relation(rec: FactRecord) -> bool:
     """True if the prompt has text before the subject, so the subject key can attend to it."""
     return rec.prompt.find(rec.subject.strip()) > 0
+
+
+def load_aligned_keys(
+    npz: Mapping[str, np.ndarray], split_sizes: dict[str, int], layer: int
+) -> np.ndarray:
+    """Concatenate ``train/val/test_L{layer}`` keys in record order, checking row counts."""
+    parts = []
+    for split in ("train", "val", "test"):
+        key = f"{split}_L{layer}"
+        if key not in npz:
+            raise ValueError(f"Layer L{layer} missing from keys npz (no {key!r}).")
+        arr = np.asarray(npz[key])
+        if arr.shape[0] != split_sizes[split]:
+            raise ValueError(
+                f"Split {split!r}: {arr.shape[0]} key rows at L{layer} but "
+                f"{split_sizes[split]} fact records."
+            )
+        parts.append(arr)
+    return np.concatenate(parts, axis=0)
 
 
 def _subject_key(rec: FactRecord) -> str:
