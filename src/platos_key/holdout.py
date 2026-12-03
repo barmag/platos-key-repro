@@ -128,3 +128,64 @@ def build_holdout_fold(
         unseen_fit_idx=_sorted_idx(other),
         seen_fit_idx=_sorted_idx(h_fit + filler.tolist()),
     )
+
+
+def _unit_rows(x: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    return x / np.where(norms == 0.0, 1.0, norms)
+
+
+def key_space_metrics(mapped: np.ndarray, true: np.ndarray, mu_b: np.ndarray) -> dict[str, float]:
+    """Mean cosine of mapped vs. true recipient keys, and top-1 retrieval among the test keys.
+
+    Both are computed on keys centred by the recipient mean ``mu_b``.
+    """
+    m = _unit_rows(np.asarray(mapped, dtype=np.float64) - mu_b)
+    t = _unit_rows(np.asarray(true, dtype=np.float64) - mu_b)
+    cosine = float(np.mean(np.sum(m * t, axis=1)))
+    nearest = np.argmax(m @ t.T, axis=1)
+    top1 = float(np.mean(nearest == np.arange(len(m))))
+    return {"cosine": cosine, "top1_retrieval": top1}
+
+
+def out_of_span_fraction(train_src: np.ndarray, test_src: np.ndarray) -> float:
+    """Mean share of each centred test row's squared norm outside the centred train row space."""
+    train = np.asarray(train_src, dtype=np.float64)
+    mu = train.mean(axis=0)
+    _, s, vt = np.linalg.svd(train - mu, full_matrices=False)
+    basis = vt[s > 1e-8 * s.max()] if s.size and s.max() > 0 else vt[:0]
+    x = np.asarray(test_src, dtype=np.float64) - mu
+    total = np.sum(x * x, axis=1)
+    keep = total > 0
+    resid = x[keep] - (x[keep] @ basis.T) @ basis
+    return float(np.mean(np.sum(resid * resid, axis=1) / total[keep])) if keep.any() else float("nan")
+
+
+def paired_bootstrap_diff(
+    a: np.ndarray, b: np.ndarray, n_boot: int = 2000, seed: int = 0
+) -> dict[str, float]:
+    """``mean(a) - mean(b)`` for paired per-pair flags, with a 95% percentile bootstrap CI."""
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    if a.shape != b.shape:
+        raise ValueError(f"Paired arrays differ in shape: {a.shape} vs {b.shape}.")
+    if a.size == 0:
+        return {"diff": float("nan"), "lo": float("nan"), "hi": float("nan")}
+    idx = np.random.default_rng(seed).integers(0, a.size, size=(n_boot, a.size))
+    diffs = a[idx].mean(axis=1) - b[idx].mean(axis=1)
+    lo, hi = np.percentile(diffs, [2.5, 97.5])
+    return {"diff": float(a.mean() - b.mean()), "lo": float(lo), "hi": float(hi)}
+
+
+def holdout_verdict(
+    retention: float | None,
+    unseen_ci: tuple[float, float],
+    control_cis: Sequence[tuple[float, float]],
+) -> str:
+    """Apply the spec's pre-registered rule: carries over / partly / does not carry over."""
+    if retention is not None and retention >= 0.8:
+        return "carries_over"
+    control_hi = max((hi for _, hi in control_cis), default=0.0)
+    if unseen_ci[0] > control_hi:
+        return "partly"
+    return "does_not_carry_over"

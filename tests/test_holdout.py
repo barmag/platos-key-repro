@@ -9,7 +9,11 @@ from platos_key.data import FactRecord
 from platos_key.holdout import (
     SUBJECT_TYPE_GROUPS,
     build_holdout_fold,
+    holdout_verdict,
     key_sees_relation,
+    key_space_metrics,
+    out_of_span_fraction,
+    paired_bootstrap_diff,
     relation_id_folds,
     subject_type_folds,
 )
@@ -177,3 +181,52 @@ def test_fold_subject_under_two_heldout_relations_never_in_test_and_fit() -> Non
         test_subj = _subjects(recs, fold.test_idx)
         assert not test_subj & _subjects(recs, fold.seen_heldout_idx)
         assert not test_subj & _subjects(recs, fold.seen_fit_idx)
+
+
+# --- diagnostics, bootstrap and verdict ---------------------------------------------------------
+
+
+def test_key_space_metrics_identity() -> None:
+    true = np.random.default_rng(0).standard_normal((20, 8))
+    m = key_space_metrics(true.copy(), true, mu_b=true.mean(axis=0))
+    assert m["cosine"] == pytest.approx(1.0)
+    assert m["top1_retrieval"] == 1.0
+
+
+def test_key_space_metrics_permuted_rows_retrieval_zero() -> None:
+    true = np.random.default_rng(0).standard_normal((20, 8))
+    m = key_space_metrics(np.roll(true, 1, axis=0), true, mu_b=np.zeros(8))
+    assert m["top1_retrieval"] == 0.0
+
+
+def test_out_of_span_fraction_inside_and_orthogonal() -> None:
+    e = np.eye(4)
+    train = np.vstack([e[0], -e[0], e[1], -e[1]])
+    inside = np.vstack([e[0] + 2 * e[1], 3 * e[1]])
+    assert out_of_span_fraction(train, inside) == pytest.approx(0.0, abs=1e-12)
+    assert out_of_span_fraction(train, np.vstack([e[2], -2 * e[2]])) == pytest.approx(1.0)
+
+
+def test_paired_bootstrap_identical_inputs() -> None:
+    a = np.random.default_rng(0).random(200) < 0.3
+    res = paired_bootstrap_diff(a, a.copy())
+    assert res["diff"] == 0.0
+    assert res["lo"] <= 0.0 <= res["hi"]
+
+
+def test_paired_bootstrap_recovers_shift() -> None:
+    a = np.ones(400, dtype=bool)
+    b = np.arange(400) % 2 == 0
+    res = paired_bootstrap_diff(a, b)
+    assert res["diff"] == pytest.approx(0.5)
+    assert res["lo"] > 0.4
+
+
+def test_holdout_verdict_rules() -> None:
+    assert holdout_verdict(0.85, (0.1, 0.2), [(0.0, 0.05)]) == "carries_over"
+    assert holdout_verdict(0.5, (0.1, 0.2), [(0.0, 0.05)]) == "partly"
+    assert holdout_verdict(0.5, (0.03, 0.08), [(0.0, 0.05)]) == "does_not_carry_over"
+
+
+def test_holdout_verdict_with_undefined_retention() -> None:
+    assert holdout_verdict(None, (0.1, 0.2), [(0.0, 0.05)]) == "partly"
