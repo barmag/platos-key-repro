@@ -16,6 +16,8 @@ from platos_key.holdout import (
     paired_bootstrap_diff,
     relation_id_folds,
     subject_type_folds,
+    summarize_condition,
+    summarize_scheme,
 )
 
 
@@ -230,3 +232,46 @@ def test_holdout_verdict_rules() -> None:
 
 def test_holdout_verdict_with_undefined_retention() -> None:
     assert holdout_verdict(None, (0.1, 0.2), [(0.0, 0.05)]) == "partly"
+
+
+# --- aggregation over repeats -------------------------------------------------------------------
+
+CONDS = ("rotated_unseen", "rotated_seen", "self_swap", "control_random", "control_shuffled")
+
+
+def test_summarize_condition_mean_and_range() -> None:
+    res = summarize_condition([(10, 100), (20, 100), (30, 100)])
+    assert res["rate"] == pytest.approx(0.2)
+    assert res["min"] == pytest.approx(0.1) and res["max"] == pytest.approx(0.3)
+    assert res["n_per_repeat"] == 100
+    assert res["ci_lo"] < 0.2 < res["ci_hi"]
+
+
+def test_summarize_condition_handles_zero_pairs() -> None:
+    res = summarize_condition([(0, 0)])
+    assert np.isnan(res["rate"])
+    assert res["n_per_repeat"] == 0
+
+
+def _synthetic_rows() -> list[dict]:
+    hits = {"rotated_seen": 40, "rotated_unseen": 36, "self_swap": 50,
+            "control_random": 2, "control_shuffled": 2}
+    rows = []
+    for repeat in range(2):
+        for i in range(100):
+            flags = {c: i < hits[c] for c in CONDS}
+            rows.append({"repeat": repeat, "key_sees_relation": i % 2 == 0,
+                         "exact": flags, "first": dict(flags)})
+    return rows
+
+
+def test_summarize_scheme_retention_and_verdict() -> None:
+    res = summarize_scheme(_synthetic_rows(), CONDS)
+    assert res["exact"]["rotated_seen"]["rate"] == pytest.approx(0.40)
+    assert res["retention_vs_seen"] == pytest.approx(0.9)
+    assert res["retention_vs_self_swap"] == pytest.approx(0.72)
+    assert res["verdict"] == "carries_over"
+    assert len(res["paired_diff"]) == 2
+    assert res["paired_diff"][0]["diff"] == pytest.approx(0.04)
+    assert set(res["by_key_sees_relation"]) == {"true", "false"}
+    assert res["by_key_sees_relation"]["true"]["rotated_seen"]["n_per_repeat"] == 50

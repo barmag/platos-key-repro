@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from platos_key.dark import wilson_interval
 from platos_key.data import FactRecord
 
 # Dominant subject type per CounterFact relation (strict scheme). See
@@ -189,3 +190,79 @@ def holdout_verdict(
     if unseen_ci[0] > control_hi:
         return "partly"
     return "does_not_carry_over"
+
+
+def summarize_condition(per_repeat: Sequence[tuple[int, int]]) -> dict[str, float]:
+    """Mean over repeats of pooled rates, min-max range, and a Wilson CI at per-repeat size.
+
+    The CI uses the mean per-repeat ``n`` because repeats reuse the same facts.
+    """
+    valid = [(k, n) for k, n in per_repeat if n > 0]
+    if not valid:
+        nan = float("nan")
+        return {"rate": nan, "min": nan, "max": nan, "ci_lo": nan, "ci_hi": nan, "n_per_repeat": 0}
+    rates = [k / n for k, n in valid]
+    rate = float(np.mean(rates))
+    n_mean = int(round(np.mean([n for _, n in valid])))
+    lo, hi = wilson_interval(int(round(rate * n_mean)), n_mean)
+    return {
+        "rate": rate,
+        "min": float(min(rates)),
+        "max": float(max(rates)),
+        "ci_lo": lo,
+        "ci_hi": hi,
+        "n_per_repeat": n_mean,
+    }
+
+
+def _rate_table(rows: Sequence[dict], conditions: Sequence[str], metric: str) -> dict[str, dict]:
+    repeats = sorted({row["repeat"] for row in rows})
+    table: dict[str, dict] = {}
+    for cond in conditions:
+        per_repeat = []
+        for rep in repeats:
+            flags = [bool(row[metric][cond]) for row in rows if row["repeat"] == rep]
+            per_repeat.append((sum(flags), len(flags)))
+        table[cond] = summarize_condition(per_repeat)
+    return table
+
+
+def _ratio(num: float, den: float) -> float | None:
+    if not np.isfinite(num) or not np.isfinite(den) or den <= 0:
+        return None
+    return float(num / den)
+
+
+def summarize_scheme(pair_rows: Sequence[dict], conditions: Sequence[str]) -> dict:
+    """Headline rates, retention, paired differences, verdict and key-sees-relation slice."""
+    exact = _rate_table(pair_rows, conditions, "exact")
+    first = _rate_table(pair_rows, conditions, "first")
+    unseen, seen = exact["rotated_unseen"], exact["rotated_seen"]
+    retention = _ratio(unseen["rate"], seen["rate"])
+
+    paired = []
+    for rep in sorted({row["repeat"] for row in pair_rows}):
+        rows = [row for row in pair_rows if row["repeat"] == rep]
+        a = np.array([row["exact"]["rotated_seen"] for row in rows], dtype=bool)
+        b = np.array([row["exact"]["rotated_unseen"] for row in rows], dtype=bool)
+        paired.append({"repeat": rep, **paired_bootstrap_diff(a, b, seed=rep)})
+
+    controls = [exact[c] for c in ("control_random", "control_shuffled") if c in exact]
+    verdict = holdout_verdict(
+        retention,
+        (unseen["ci_lo"], unseen["ci_hi"]),
+        [(c["ci_lo"], c["ci_hi"]) for c in controls if np.isfinite(c["ci_hi"])],
+    )
+    by_sees = {
+        key: _rate_table([r for r in pair_rows if r["key_sees_relation"] is flag], conditions, "exact")
+        for key, flag in (("true", True), ("false", False))
+    }
+    return {
+        "exact": exact,
+        "first": first,
+        "retention_vs_seen": retention,
+        "retention_vs_self_swap": _ratio(unseen["rate"], exact["self_swap"]["rate"]),
+        "paired_diff": paired,
+        "verdict": verdict,
+        "by_key_sees_relation": by_sees,
+    }
