@@ -210,7 +210,7 @@ def main() -> None:
     scheme_folds = {s: _scheme_folds(s, records, args.n_folds) for s in args.schemes}
     for scheme, (_, unmapped) in scheme_folds.items():
         if unmapped:
-            print(f"[{scheme}] unmapped: {unmapped} (kept in every fit, never tested)")
+            print(f"[{scheme}] unmapped: {unmapped} (kept in every fit, never tested)", flush=True)
 
     config: dict[str, Any] = {
         "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
@@ -236,7 +236,7 @@ def main() -> None:
         src_keys = load_aligned_keys(src_npz, sizes, l_src)
         dst_keys = load_aligned_keys(dst_npz, sizes, l_dst)
 
-        print(f"\n=== {src_id} L{l_src} -> {dst_id} L{l_dst} ({direction}) ===")
+        print(f"\n=== {src_id} L{l_src} -> {dst_id} L{l_dst} ({direction}) ===", flush=True)
         model, tok = load_model_and_tokenizer(dst_id, device=args.device)
         first_ids = [target_first_token_id(tok, r.target_true) for r in records]
         summary[direction], fold_rows[direction], pair_rows[direction] = {}, {}, {}
@@ -259,7 +259,8 @@ def main() -> None:
                         f"  {scheme} r{repeat} {name}: n_fit={row['n_fit']} "
                         f"pairs={row['n_test_pairs']} "
                         f"unseen={row['rates']['rotated_unseen']['exact'] * 100:.1f}% "
-                        f"seen={row['rates']['rotated_seen']['exact'] * 100:.1f}%"
+                        f"seen={row['rates']['rotated_seen']['exact'] * 100:.1f}%",
+                        flush=True,
                     )
             summary[direction][scheme] = summarize_scheme(s_pairs, CONDITIONS)
             fold_rows[direction][scheme] = s_folds
