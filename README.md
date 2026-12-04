@@ -1,6 +1,6 @@
 # platos-key-repro
 
-Minimal reproduction of [Plato's Key (Hazy Research, 2026-11-25)](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key): closed-form orthogonal Procrustes rotation + global scale for cross-model factual key transfer across `google/gemma-2-2b` ↔ `Qwen/Qwen2.5-1.5B` (baseline PoC), `google/gemma-3-12b-pt` ↔ `Qwen/Qwen3-8B-Base` (Path 1 scaled run), and three Gemma 4 architectures (`gemma-4-12B` dense, `gemma-4-E4B` PLE + KV sharing, `gemma-4-26B-A4B` MoE) ↔ `Qwen/Qwen3-8B-Base` (Path 2), alongside self-swap ceiling, random/shuffled controls, and mutual nearest-neighbor (mKNN) layer selection. A [dark-memory experiment](#dark-memories-path-1) on the Path 1 pair tests whether a rotated key makes the recipient recall facts it misses on its own.
+Minimal reproduction of [Plato's Key (Hazy Research, 2026-11-25)](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key): closed-form orthogonal Procrustes rotation + global scale for cross-model factual key transfer across `google/gemma-2-2b` ↔ `Qwen/Qwen2.5-1.5B` (baseline PoC), `google/gemma-3-12b-pt` ↔ `Qwen/Qwen3-8B-Base` (Path 1 scaled run), and three Gemma 4 architectures (`gemma-4-12B` dense, `gemma-4-E4B` PLE + KV sharing, `gemma-4-26B-A4B` MoE) ↔ `Qwen/Qwen3-8B-Base` (Path 2), alongside self-swap ceiling, random/shuffled controls, and mutual nearest-neighbor (mKNN) layer selection. A [dark-memory experiment](#dark-memories-path-1) on the Path 1 pair tests whether a rotated key makes the recipient recall facts it misses on its own. An [unseen-relation holdout](#unseen-relation-holdout-path-1) tests whether the map transfers relations it was not fit on.
 
 ## Results Summary (Held-Out Test Exact Prefix Accuracy)
 
@@ -187,10 +187,48 @@ Plato's Key §3 calls a fact a *dark memory* when the donor recalls it, the reci
 - **Our qualification rate (82% / 96%) is much higher than the paper's 56%.** The strict exact-prefix recall check counts phrasing failures as misses ("the German company BMW", "the Philippines"), and the few-shot and rank checks then qualify them. The rank check is also easy for small relations: 168 misses in Gemma-3 → Qwen3 and 87 in Qwen3 → Gemma-3 have fewer than 10 candidate answers. The unqualified group is therefore small and conservative.
 - **The recall check reproduces step 1.** Rerunning it over all of CounterFact gives 2,959 facts both models recall, which include 2,955 of the 2,959 step-1 shared facts. The own-key baseline (0.6% / 1.3%) shows how often the generation path disagrees with the recall check on borderline facts.
 
+## Unseen-Relation Holdout (Path 1)
+
+Does one Procrustes map serve every relation, or does it only work on the relations it was fit on? Each fold holds some relations out of the fit and compares two maps on the same test pairs from those relations:
+
+- the *unseen* fit has none of their facts;
+- the *seen* fit is the same size and includes facts on half of their subjects.
+
+No test subject appears in either fit. R = unseen / seen measures how much of the transfer survives without having seen the relation. There are two schemes:
+
+- **Lenient:** 5 folds of whole relation IDs, balanced by fact count. Near-twin relations (P178/P176 maker, P103/P37/P364/P407 language, P27/P17/P495 country) can still land in different folds.
+- **Strict:** each fold holds out one subject type (person, product, place, work, organization), so every relation about that kind of subject is unseen together.
+
+Each scheme runs 3 times with different subject splits. The verdict rule was fixed before the run: R ≥ 0.8 → *carries over*; otherwise, if unseen beats every control (Wilson CIs don't overlap) → *partly*; otherwise *does not carry over*. Design: [`docs/superpowers/specs/2026-12-03-relation-holdout-design.md`](docs/superpowers/specs/2026-12-03-relation-holdout-design.md). Charts, per-relation breakdown and examples: `notebooks/04_relation_holdout.ipynb`.
+
+| Direction (layers) | Scheme | Rotated (seen) | Rotated (unseen) | Self-swap | Random / Shuffled | R (per repeat) | Verdict |
+|---|---|---:|---:|---:|---:|---|---|
+| `gemma-3-12b-pt` → `Qwen3-8B-Base` (L20 → L18) | lenient (relation ID) | 19.3% | 17.3% | 42.6% | 2.3% / 2.3% | **0.89** (0.87–0.92) | carries over |
+| `gemma-3-12b-pt` → `Qwen3-8B-Base` (L20 → L18) | strict (subject type) | 18.5% | 12.6% | 41.3% | 2.1% / 1.9% | 0.68 (0.68–0.69) | partly |
+| `Qwen3-8B-Base` → `gemma-3-12b-pt` (L30 → L12) | lenient (relation ID) | 41.9% | 33.8% | 53.2% | 1.8% / 2.0% | **0.81** (0.77–0.84) | carries over (borderline) |
+| `Qwen3-8B-Base` → `gemma-3-12b-pt` (L30 → L12) | strict (subject type) | 42.2% | 26.4% | 54.6% | 1.7% / 1.9% | 0.63 (0.60–0.66) | partly |
+
+*(Exact-prefix accuracy, mean of 3 repeats. Each repeat tests ≈1,480 pairs, one per test fact: about half the subjects of every relation, across the folds. Wilson 95% intervals are ±1.7–2.5 points; see the notebook.)*
+
+- **The map is mostly general, not relation-specific.** A map that never saw a relation still transfers it far above every control (12.6–33.8% vs ≤2.3%) in all four cells. When only the relation ID is held out, it keeps 81–89% of the seen map's transfer. Seen beats unseen in every repeat of every cell, though (paired bootstrap, every 95% CI above 0): fitting on a relation always helps a little.
+- **Holding out a whole subject type costs much more.** R drops to 0.63–0.68. The two schemes differ in what the fit still has: under the lenient scheme a held-out relation usually has a near-twin, or at least the same kind of subject, still in the fit. Under the strict scheme nothing about that kind of subject is. The key-space diagnostics agree. The fit has fewer keys than dimensions, so the map is pinned down only inside the span of its training keys. For Qwen3 source keys, the share of a test key's squared norm outside that span is 8–9% for the seen fits, 13% for the lenient unseen fit, and 17% for the strict one (up to 26% for products). Gemma-3 keys stay at 2–4% throughout. The largest single drop is for products in Qwen3 → Gemma-3: 6.8% unseen vs 32.1% seen.
+- **The direction matters as in the main experiment.** Qwen3 → Gemma-3 has more to lose and loses more (seen − unseen 7–10 points lenient, 14–17 strict). Gemma-3 → Qwen3 loses 2 and 6 points. That direction's transfer is weak even with the seen map: the unseen map's output is word-for-word the random control's on 52% of its pairs, so there is little transfer to lose.
+- **Keys that cannot see the relation are hit hardest.** In 23 of 30 relations the subject comes first ("X was developed by"), so the key at the last subject token cannot see the relation. Those pairs (≈70% of the test set) transfer about half as well, seen or unseen. In Qwen3 → Gemma-3 lenient, for example, unseen transfer is 26.5% on them vs 51.0% on the rest, though self-swap is also lower on them (48.7% vs 63.8%). The strict holdout costs them the most: in Qwen3 → Gemma-3 their transfer drops from 36.2% seen to 17.0% unseen, while relation-first pairs drop from 55.9% to 48.0%.
+- **Caveat: the layers were not re-selected.** Every fold uses the step-3 layer pair, and step 3 chose it with all relations in the fit. A truly zero-shot pipeline would also pick layers without the held-out relations. The seen fits reproduce step 3 (19.3/18.5% vs 18.5%; 41.9/42.2% vs 40.1%), so the size-matched fits are not weaker than the original.
+
+```bash
+export HSA_OVERRIDE_GFX_VERSION=11.0.0
+OUT=artifacts/gemma3-12b_qwen3-8b
+# 6. Relation holdout at the step-3 layers (~2.7 h on Strix Halo; writes $OUT/holdout_results.json)
+uv run --no-sync python scripts/06_relation_holdout.py \
+  --facts-path $OUT/shared_facts.json --artifacts-dir $OUT \
+  --donor-id google/gemma-3-12b-pt --recipient-id Qwen/Qwen3-8B-Base
+uv run --no-sync jupyter lab notebooks/04_relation_holdout.ipynb
+```
+
 ## Next Steps
 
 ### Additional Follow-Up Experiments
-- **Unseen-relation (zero-shot) holdout:** Hold out entire `relation_id` groups from Procrustes fitting to verify that the learned rotation is relation-agnostic rather than relation-specific.
 - **3-model chaining ($A \to B \to C$):** Test transitive composition of Procrustes maps across three model families (e.g., `Qwen3` → `Gemma-3` → `Llama-3.1`/`Mistral`/`CohereLabs/tiny-aya-base`).
 - **Base ↔ Instruct & quantization ablations:** Test whether SFT/RLHF or 4-bit quantization preserves the Platonic key geometry.
 
