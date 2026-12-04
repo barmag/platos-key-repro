@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 
 from platos_key.chain import (
+    C_CONDITIONS,
+    CONTROLS,
     chain_verdict,
     check_key_alignment,
     compose_procrustes,
@@ -11,6 +13,7 @@ from platos_key.chain import (
     rate_with_ci,
     slice_keys,
     subject_folds,
+    subject_halves,
     subset_splits,
     summarize_direction,
 )
@@ -174,6 +177,7 @@ def test_summarize_direction_end_to_end():
                 i % 2,
                 {
                     "direct": i < 6,
+                    "direct_full": i < 7,
                     "chain": i < 3,
                     "self_swap": i < 8,
                     "hop2_only": i < 4,
@@ -187,6 +191,7 @@ def test_summarize_direction_end_to_end():
     s = summarize_direction(c_rows, b_rows)
     assert s["retention_chain_vs_direct"] == pytest.approx(0.5)
     assert s["retention_direct_vs_self"] == pytest.approx(0.75)
+    assert s["retention_chain_vs_direct_full"] == pytest.approx(3 / 7)
     assert s["r1"] == pytest.approx(0.5)
     assert s["r2"] == pytest.approx(0.5)
     assert s["predicted_chain"] == pytest.approx(0.8 * 0.5 * 0.5)
@@ -199,3 +204,52 @@ def test_summarize_direction_end_to_end():
     assert s["paired_diff"]["diff"] == pytest.approx(-0.3)
     assert s["exact"]["path1_repro"]["n"] == 0
     assert s["exact"]["hop1_only"]["n"] == 10
+
+
+def test_subject_halves_disjoint_cover_and_deterministic():
+    recs = _folds_records()
+    h1, h2 = subject_halves(recs, seed=3)
+    assert len(h1) > 0 and len(h2) > 0
+    assert sorted(np.concatenate([h1, h2]).tolist()) == list(range(len(recs)))
+    for h in (h1, h2):
+        assert h.dtype == np.int64 and h.tolist() == sorted(h.tolist())
+    s1 = {recs[i].subject.strip().lower() for i in h1}
+    s2 = {recs[i].subject.strip().lower() for i in h2}
+    assert not s1 & s2
+    a1, a2 = subject_halves(recs, seed=3)
+    assert np.array_equal(h1, a1) and np.array_equal(h2, a2)
+
+
+def test_subject_halves_needs_two_subjects():
+    recs = [_fact(i, "P1", "Solo", "Solo is", f"T{i}") for i in range(4)]
+    with pytest.raises(ValueError):
+        subject_halves(recs, seed=0)
+
+
+def test_conditions_include_random_hub_and_direct_full():
+    assert "chain_random_hub" in C_CONDITIONS and "chain_random_hub" in CONTROLS
+    assert "direct_full" in C_CONDITIONS and "direct_full" not in CONTROLS
+
+
+def test_summarize_direction_random_hub_blocks_partly():
+    c_rows = [
+        _row(
+            i % 2,
+            {
+                "direct": i < 60,
+                "chain": i < 30,
+                "self_swap": i < 80,
+                "hop2_only": i < 40,
+                "control_random": False,
+                "control_shuffled": False,
+                "chain_shuffled_hop1": False,
+                "chain_random_hub": i < 30,
+            },
+        )
+        for i in range(100)
+    ]
+    b_rows = [_row(i % 2, {"hop1_only": i < 50, "self_swap_B": True}) for i in range(100)]
+    assert summarize_direction(c_rows, b_rows)["verdict"] == "does_not_compose"
+    for row in c_rows:
+        row["exact"]["chain_random_hub"] = False
+    assert summarize_direction(c_rows, b_rows)["verdict"] == "partly_composes"

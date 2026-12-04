@@ -14,16 +14,18 @@ from platos_key.procrustes import ProcrustesMap
 SPLITS = ("train", "val", "test")
 C_CONDITIONS = (
     "direct",
+    "direct_full",
     "chain",
     "self_swap",
     "hop2_only",
     "control_random",
     "control_shuffled",
     "chain_shuffled_hop1",
+    "chain_random_hub",
     "path1_repro",
 )
 B_CONDITIONS = ("hop1_only", "self_swap_B", "path1_repro_B")
-CONTROLS = ("control_random", "control_shuffled", "chain_shuffled_hop1")
+CONTROLS = ("control_random", "control_shuffled", "chain_shuffled_hop1", "chain_random_hub")
 
 
 def subset_splits(
@@ -92,6 +94,14 @@ def subject_folds(records: Sequence[FactRecord], n_folds: int, seed: int) -> lis
     for i, rec in enumerate(records):
         folds[fold_of[_subject_key(rec)]].append(i)
     return [np.array(f, dtype=np.int64) for f in folds if f]
+
+
+def subject_halves(records: Sequence[FactRecord], seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Split record indices into two halves with no subject in both, for disjoint hop fits."""
+    halves = subject_folds(records, 2, seed)
+    if len(halves) < 2:
+        raise ValueError("subject_halves needs records with at least two distinct subjects.")
+    return halves[0], halves[1]
 
 
 def compose_procrustes(first: ProcrustesMap, second: ProcrustesMap) -> ProcrustesMap:
@@ -182,6 +192,7 @@ def summarize_direction(c_rows: Sequence[dict], b_rows: Sequence[dict]) -> dict:
         "exact": exact,
         "first": first,
         "retention_chain_vs_direct": retention,
+        "retention_chain_vs_direct_full": _ratio(rate["chain"], rate["direct_full"]),
         "retention_direct_vs_self": _ratio(rate["direct"], rate["self_swap"]),
         "r1": r1,
         "r2": r2,
