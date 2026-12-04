@@ -3,8 +3,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from platos_key.chain import check_key_alignment, slice_keys, subset_splits
+from platos_key.chain import (
+    check_key_alignment,
+    compose_procrustes,
+    slice_keys,
+    subject_folds,
+    subset_splits,
+)
 from platos_key.data import FactRecord
+from platos_key.procrustes import apply_procrustes, fit_procrustes
 
 
 def _fact(fid: int, rel: str, subject: str, prompt: str, target: str) -> FactRecord:
@@ -61,3 +68,53 @@ def test_check_key_alignment_raises_on_low_cosine():
     b[2] = -b[2]
     with pytest.raises(ValueError):
         check_key_alignment(a, b)
+
+
+def _folds_records() -> list[FactRecord]:
+    subjects = ["Alpha", "alpha ", "Beta", "Gamma", " gamma", "Delta", "Eps", "Zeta", "Eta", "Theta", "Iota"]
+    recs = []
+    for i in range(23):
+        s = subjects[i % len(subjects)]
+        recs.append(_fact(i, f"P{i % 3}", s, f"{s.strip()} is", f"T{i}"))
+    return recs
+
+
+def test_subject_folds_partition_disjoint_and_deterministic():
+    recs = _folds_records()
+    assert len({r.subject.strip().lower() for r in recs}) == 9
+    folds = subject_folds(recs, n_folds=5, seed=3)
+    flat = np.concatenate(folds)
+    assert sorted(flat.tolist()) == list(range(len(recs)))
+    owner: dict[str, int] = {}
+    for f, idx in enumerate(folds):
+        assert idx.dtype == np.int64 and idx.tolist() == sorted(idx.tolist())
+        for i in idx:
+            key = recs[i].subject.strip().lower()
+            assert owner.setdefault(key, f) == f
+    again = subject_folds(recs, n_folds=5, seed=3)
+    assert all(np.array_equal(a, b) for a, b in zip(folds, again, strict=True))
+    other = subject_folds(recs, n_folds=5, seed=4)
+    assert [x.tolist() for x in other] != [x.tolist() for x in folds]
+
+
+def test_compose_matches_sequential_with_different_hub_means():
+    rng = np.random.default_rng(1)
+    x, y, z = rng.normal(size=(40, 6)), rng.normal(size=(40, 8)), rng.normal(size=(40, 5))
+    m1 = fit_procrustes(x, y)
+    m2 = fit_procrustes(y + 3.0, z)
+    p = rng.normal(size=(7, 6))
+    np.testing.assert_allclose(
+        apply_procrustes(compose_procrustes(m1, m2), p),
+        apply_procrustes(m2, apply_procrustes(m1, p)),
+        atol=1e-10,
+    )
+
+
+def test_compose_with_inverse_is_identity():
+    rng = np.random.default_rng(2)
+    q, _ = np.linalg.qr(rng.normal(size=(6, 6)))
+    x = rng.normal(size=(50, 6))
+    y = 2.5 * (x - x.mean(0)) @ q.T + 1.0
+    fwd, back = fit_procrustes(x, y), fit_procrustes(y, x)
+    p = rng.normal(size=(9, 6))
+    np.testing.assert_allclose(apply_procrustes(compose_procrustes(fwd, back), p), p, atol=1e-8)

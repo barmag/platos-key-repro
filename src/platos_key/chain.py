@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 
 from platos_key.data import FactRecord
+from platos_key.procrustes import ProcrustesMap
 
 SPLITS = ("train", "val", "test")
 
@@ -59,3 +60,32 @@ def check_key_alignment(sliced: np.ndarray, fresh: np.ndarray, min_cos: float = 
             f"(row {int(cos.argmin())})."
         )
     return worst
+
+
+def _subject_key(rec: FactRecord) -> str:
+    return rec.subject.strip().lower()
+
+
+def subject_folds(records: Sequence[FactRecord], n_folds: int, seed: int) -> list[np.ndarray]:
+    """Split record indices into ``n_folds`` folds with no subject in two folds.
+
+    Unique subjects are sorted, permuted with ``seed`` and dealt round-robin; empty folds are dropped.
+    """
+    subjects = sorted({_subject_key(r) for r in records})
+    order = np.random.default_rng(seed).permutation(len(subjects))
+    fold_of = {subjects[j]: rank % n_folds for rank, j in enumerate(order)}
+    folds: list[list[int]] = [[] for _ in range(n_folds)]
+    for i, rec in enumerate(records):
+        folds[fold_of[_subject_key(rec)]].append(i)
+    return [np.array(f, dtype=np.int64) for f in folds if f]
+
+
+def compose_procrustes(first: ProcrustesMap, second: ProcrustesMap) -> ProcrustesMap:
+    """Exact single map equal to ``second(first(x))``."""
+    return ProcrustesMap(
+        mu_a=first.mu_a,
+        mu_b=second.mu_b + second.scale * (first.mu_b - second.mu_a) @ second.R.T,
+        R=second.R @ first.R,
+        scale=first.scale * second.scale,
+        n_train=min(first.n_train, second.n_train),
+    )
