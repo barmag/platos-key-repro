@@ -20,7 +20,8 @@
 - Gemma-2 key layers: stride 3 → `[0, 3, …, 39, 41]` (use step 2's `_select_layers` rule).
 - Sweeps use `fit_procrustes(..., fast_svd=True)` and `evaluate_swaps_fast`. Test fits use `fit_procrustes` without `fast_svd`, and test scoring uses `evaluate_swaps_exact(..., max_examples=0, return_per_pair=True)`.
 - Defaults: `--n-folds 5`, `--seed 42`, `--batch-size 16`, `--max-new-tokens 5`. Fold f's pair seed and control seeds are `seed + f`. Bootstrap uses 2,000 resamples with `seed=0`.
-- Verdict: `chain / direct ≥ 0.8` → `"composes"`. Otherwise, if the chain's Wilson CI lower bound is above every control's upper bound (`control_random`, `control_shuffled`, `chain_shuffled_hop1`) → `"partly_composes"`. Otherwise → `"does_not_compose"`.
+- **Disjoint halves (revision after the Task 5 smoke run, see the spec).** Every fit set (train for the sweeps, a fold's fit facts for the test) is split by subject into H1 / H2 with `subject_halves(records, seed)`. Hop 1 and `direct` are fit on H1, hop 2 on H2; `direct_full`, `path1_repro` and `path1_repro_B` on H1 ∪ H2. Halves seed: `seed` for the sweeps, `seed + f` for fold f. `chain_random_hub` replaces the hub keys with `np.random.default_rng(seed + f).standard_normal((n_records, d_hub))` (float32).
+- Verdict: `chain / direct ≥ 0.8` → `"composes"`. Otherwise, if the chain's Wilson CI lower bound is above every control's upper bound (`control_random`, `control_shuffled`, `chain_shuffled_hop1`, `chain_random_hub`) → `"partly_composes"`. Otherwise → `"does_not_compose"`.
 - Compounding reading: predicted = `self_swap × r1 × r2`, with `r1 = hop1_only / self_swap_B` and `r2 = hop2_only / self_swap`. Predicted below the chain CI → `"better_than_compounding"`; inside it → `"matches_compounding"`; above it → `"worse_than_compounding"`; undefined → `"undefined"`.
 - Progress prints use `flush=True`.
 - Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
@@ -189,8 +190,19 @@
     - `direct_sweep`: matrix plus src and dst layer lists
     - `hub_sweep`: list of `{"hub_layer", "val_first"}`, plus `direct_val_first` for reference
     - `summary`: `summarize_direction`
-    - `folds`: per fold `n_fit`, `n_pairs_c`, `n_pairs_b`, rates and `key_space` for `direct` / `chain` / `hop2_only`
+    - `folds`: per fold `n_fit`, `n_h1`, `n_h2`, `n_pairs_c`, `n_pairs_b`, rates and `key_space` for `direct` / `direct_full` / `chain` / `chain_random_hub` / `hop2_only`
     - `pairs_c` and `pairs_b`: row schema from Task 3
+
+> **Revision (2026-12-04, approved by the user):** the first smoke run showed a random-noise hub chaining as well as Qwen3 when every map shared fit facts (see the spec's anti-goals). Steps 0a–0c add the disjoint-halves design; Step 1 below is amended by the Global Constraints' "Disjoint halves" line.
+
+- [ ] **Step 0a: Write failing tests in `tests/test_chain.py`.**
+  - `test_subject_halves_disjoint_cover_and_deterministic`: on `_folds_records()`, `subject_halves(recs, seed=3)` returns two sorted int64 index arrays that partition `range(len(recs))`, share no subject, are both non-empty, and are identical on a second call.
+  - `test_subject_halves_needs_two_subjects`: records with one subject raise `ValueError`.
+  - `test_conditions_include_random_hub_and_direct_full`: `"chain_random_hub"` in `C_CONDITIONS` and `CONTROLS`; `"direct_full"` in `C_CONDITIONS`, not in `CONTROLS`.
+  - `test_summarize_direction_random_hub_blocks_partly`: c_rows where chain = 3/10, direct = 6/10, other controls all False but `chain_random_hub` = 3/10 → verdict `"does_not_compose"`.
+  - Extend `test_summarize_direction_end_to_end` with `direct_full` (i < 7) and assert `s["retention_chain_vs_direct_full"] == pytest.approx(3 / 7)`.
+- [ ] **Step 0b: Run them.** Expected: FAIL (import error for `subject_halves`, then the assertions).
+- [ ] **Step 0c: Implement in `chain.py`.** `subject_halves(records: Sequence[FactRecord], seed: int) -> tuple[np.ndarray, np.ndarray]` via `subject_folds(records, 2, seed)`, raising `ValueError` if fewer than two subjects. Add the two conditions and the control; add `retention_chain_vs_direct_full` to `summarize_direction`. Run `tests/test_chain.py`, then the full suite. Expected: PASS.
 
 - [ ] **Step 1: Write the script.**
   - Args: `--chain-dir`, `--path1-results` (default `artifacts/gemma3-12b_qwen3-8b/results.json`), the three model IDs and names (defaults from Global Constraints), `--directions forward,reverse`, `--n-folds`, `--seed`, `--batch-size`, `--max-new-tokens`, `--limit-pairs` (caps pairs per fold and val pairs), `--layer-subset` (keep every Nth layer of each sweep grid; default 1), `--output` (default `<chain-dir>/chain_results.json`).
@@ -221,7 +233,8 @@
   - both directions present
   - each fold has `n_pairs_c > 0` and `n_pairs_b > 0`
   - `path1_repro` only in forward and `path1_repro_B` only in reverse
-  - controls ≤ about 15% (small n)
+  - controls ≤ about 15% (small n), and `chain_random_hub` ≤ about 15%
+  - `direct_full` ≥ `direct` - a few points (more fit data should not hurt much)
   - the JSON loads and `summary.verdict` is set
 - [ ] **Step 4: Commit** with the message "Add step 8: chain vs direct evaluation".
 
@@ -239,7 +252,7 @@
 - [ ] **Step 2: Check the spec's sanity checks.** If any fails, stop, report it and use superpowers:systematic-debugging.
   - `path1_repro` (forward) is within about 5 points of 40.1%, and `path1_repro_B` (reverse) within about 5 points of 18.5%.
   - `self_swap` for Gemma-3 (forward) is near 53.6%.
-  - Controls are at about 1–5%.
+  - Controls are at about 1–5%, `chain_random_hub` included.
 
 ---
 

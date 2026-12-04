@@ -27,7 +27,8 @@ Every experiment so far fits one Procrustes map (rotation + global scale) betwee
 - **Non-goal:** chains longer than three models, other hubs, or other families. The scripts take model IDs as arguments, so those are reruns.
 - **Non-goal:** fitting a map on facts the models don't recall (the fit-size idea raised earlier).
 - **Anti-goal:** giving the chain more layer tuning than the direct map. A chain that wins only because it was tuned over more layer combinations says nothing about composition.
-- **Anti-goal:** different training facts for different maps. Every map in a fold is fit on the same facts, so a chain − direct gap cannot come from data.
+- **Anti-goal:** a chain that works by relaying fact identity rather than by composing two maps. With fewer fit facts (~2,000) than key dimensions (3,584–4,096), two maps fit on the **same** facts compose into the direct map whatever the hub holds: in the step 8 smoke run a hub of random Gaussian noise chained as well as Qwen3 (top-1 retrieval 0.643 vs direct 0.667). So the two hops are fit on **disjoint** facts, and a random-hub chain is a control.
+- **Anti-goal:** more fit data for the direct map than for each hop. The headline `direct` is fit on as many facts as each hop.
 
 ## Approaches considered
 
@@ -53,58 +54,64 @@ Expected size: about 2,000–2,500 facts. The 3-way overlap of Path 1 and the Ge
 - Write one npz per model (`keys_gemma2.npz`, `keys_qwen3.npz`, `keys_gemma3.npz`) in the existing format: `layers`, `num_layers`, `{train,val,test}_L{layer}`, rows in `chain_facts.json` order.
 - **Check:** for 16 random chain facts, re-extract the Qwen3 key at one layer and compare it with the sliced row (max abs diff below bf16 noise). This catches a misaligned slice.
 
-### Layer selection (step 8, on validation, maps fit on train)
+### Disjoint halves (revision after the smoke run)
+
+Any fit set (train for layer selection; a fold's fit facts for the test) is split **by subject** into two halves, H1 and H2, with a fixed seed (`subject_halves`). Hop 1 (A → B) is fit on H1, hop 2 (B → C) on H2, and the headline direct map (A → C) on H1, so every map in the comparison sees the same number of facts and hop 2 never sees the facts hop 1 was fit on. This is also the realistic use of a hub: each spoke is fit on its own data. `direct_full`, fit on H1 ∪ H2, is reported as an extra reference line.
+
+### Layer selection (step 8, on validation, maps fit on train halves)
 
 Per direction (A → C via B):
-1. **Direct sweep:** fit A L_a → C L_c on train for every grid pair. Score on val pairs swapped into C with `evaluate_swaps_fast`, as step 3 does. Pick (L_A, L_C) by argmax.
-2. **Hub sweep:** for each Qwen3 grid layer L_b, fit hop 1 (A L_A → B L_b) and hop 2 (B L_b → C L_C) on train. Map val keys through both, swap into C at L_C, and score with `evaluate_swaps_fast`. Pick L_B by argmax.
+1. **Direct sweep:** fit A L_a → C L_c on train H1 for every grid pair. Score on val pairs swapped into C with `evaluate_swaps_fast`, as step 3 does. Pick (L_A, L_C) by argmax.
+2. **Hub sweep:** for each Qwen3 grid layer L_b, fit hop 1 (A L_A → B L_b) on train H1 and hop 2 (B L_b → C L_C) on train H2. Map val keys through both, swap into C at L_C, and score with `evaluate_swaps_fast`. Pick L_B by argmax.
 3. Save both sweep matrices for the notebook.
 
 ### Test: 5-fold cross-fit by subject (step 8)
 
-The pool is **train ∪ test** of the chain facts; val is used only for layer selection. Its subjects are split into 5 folds with a fixed seed. For each fold, every map is fit on the other four folds' facts, and the fold's facts are tested. Every pool fact is tested exactly once, and each fit (≈80% of the pool) is about the size of the original train split.
+The pool is **train ∪ test** of the chain facts; val is used only for layer selection. Its subjects are split into 5 folds with a fixed seed. For each fold, the other four folds' facts are the fit set, split into halves H1 / H2 as above, and the fold's facts are tested. Every pool fact is tested exactly once; each half-fit is about 40% of the pool (≈980 facts).
 
 Conditions, swapped into C at L_C, exact prefix with `evaluate_swaps_exact(..., return_per_pair=True)`, on the same pairs (`build_swap_pairs` on the fold's facts with C's first-token IDs):
 
 | Condition | Key put into C |
 |---|---|
-| `direct` | A L_A → C L_C map |
-| `chain` | hop 2 (B L_B → C L_C) ∘ hop 1 (A L_A → B L_B) |
+| `direct` | A L_A → C L_C map, fit on H1 |
+| `direct_full` | A L_A → C L_C map, fit on H1 ∪ H2 (reference only) |
+| `chain` | hop 2 (B L_B → C L_C, fit on H2) ∘ hop 1 (A L_A → B L_B, fit on H1) |
 | `self_swap` | C's own key at L_C |
 | `hop2_only` | hop 2 applied to B's **true** key at L_B: the second hop alone |
 | `control_random` | random orthogonal map shaped like `direct` |
-| `control_shuffled` | direct map fit on shuffled pairs |
-| `chain_shuffled_hop1` | hop 2 ∘ (hop 1 fit on shuffled pairs): does the chain need a real first hop? |
-| `path1_repro` | forward only: Qwen3 L30 → Gemma-3 L12 map applied to Qwen3's true keys, swapped into Gemma-3 at L12 (Path 1's layers) |
+| `control_shuffled` | direct map fit on shuffled H1 pairs |
+| `chain_shuffled_hop1` | hop 2 ∘ (hop 1 fit on shuffled H1 pairs): does the chain need a real first hop? |
+| `chain_random_hub` | the chain with Qwen3's keys replaced by random Gaussian vectors of Qwen3's width (fixed seed per fold), hops fit on H1 / H2 as usual: does the chain need a real hub? |
+| `path1_repro` | forward only: Qwen3 L30 → Gemma-3 L12 map fit on H1 ∪ H2, applied to Qwen3's true keys, swapped into Gemma-3 at L12 (Path 1's layers and fit size) |
 
 **Hop 1 alone** needs B loaded. With B as recipient, on pairs built with B's first-token IDs from the same fold facts:
-- `hop1_only`: hop 1 key swapped into B at L_B;
+- `hop1_only`: hop 1 (fit on H1) key swapped into B at L_B;
 - `self_swap_B`: B's own key at L_B;
-- `path1_repro_B` (reverse only): Gemma-3 L20 → Qwen3 L18 map applied to Gemma-3's true keys, swapped into Qwen3 at L18 (Path 1's layers).
+- `path1_repro_B` (reverse only): Gemma-3 L20 → Qwen3 L18 map fit on H1 ∪ H2, applied to Gemma-3's true keys, swapped into Qwen3 at L18 (Path 1's layers).
 
 ### Statistics and the pre-registered reading
 
 - Rates per condition pooled over folds, with Wilson 95% CIs.
-- **Chain retention** R_chain = chain / direct. Paired bootstrap (2,000 resamples) on chain − direct over the same pairs.
+- **Chain retention** R_chain = chain / direct (both at half fit size). Paired bootstrap (2,000 resamples) on chain − direct over the same pairs. chain / direct_full is reported alongside.
 - **Verdict (fixed now):**
   - R_chain ≥ 0.8 → **composes**;
-  - otherwise, chain's CI lower bound above every control's upper bound (`control_random`, `control_shuffled`, `chain_shuffled_hop1`) → **partly composes**;
+  - otherwise, chain's CI lower bound above every control's upper bound (`control_random`, `control_shuffled`, `chain_shuffled_hop1`, `chain_random_hub`) → **partly composes**;
   - otherwise → **does not compose**.
 - **Compounding prediction (fixed now):** r1 = hop1_only / self_swap_B, r2 = hop2_only / self_swap; predicted chain rate = self_swap × r1 × r2. If the prediction lies below the chain's Wilson CI → **better than compounding**; inside it → **matches compounding**; above it → **worse than compounding**.
 - **Secondary (generation as family):** direct retention (direct / self_swap) for Gemma-2 ↔ Gemma-3, next to hop retentions r1, r2 for the cross-family hops.
-- **Key space:** for `direct`, `chain` and `hop2_only` per fold, `key_space_metrics` (cosine and top-1 retrieval against C's true test keys).
+- **Key space:** for `direct`, `direct_full`, `chain`, `chain_random_hub` and `hop2_only` per fold, `key_space_metrics` (cosine and top-1 retrieval against C's true test keys).
 
 ### Sanity checks (stop and debug if one fails)
 
-- `path1_repro` (Qwen3 → Gemma-3) and `path1_repro_B` (Gemma-3 → Qwen3) are within about 5 points of Path 1's 40.1% / 18.5%. They use Path 1's layers on the chain facts and folds, so a larger gap means the subsetting, slicing or folds are wrong.
+- `path1_repro` (Qwen3 → Gemma-3) and `path1_repro_B` (Gemma-3 → Qwen3) are within about 5 points of Path 1's 40.1% / 18.5%. They use Path 1's layers and full fit size on the chain facts and folds, so a larger gap means the subsetting, slicing or folds are wrong.
 - `self_swap` for Gemma-3 is near Path 1's 53.6%; for Qwen3, near 41.7% at L18 (other layers can differ).
-- Controls at about 1–5%.
+- Controls at about 1–5%, `chain_random_hub` included.
 - The key-slice re-extraction check passes.
 - A unit test confirms that `chain` equals applying the two fitted maps in sequence, and that composing a map with its exact inverse returns the input.
 
 ## Files
 
-- `src/platos_key/chain.py` (new): fact subsetting with row indices, key slicing, subject folds for cross-fitting, composition helper, prediction and verdict, summary.
+- `src/platos_key/chain.py` (new): fact subsetting with row indices, key slicing, subject folds for cross-fitting, subject halves for disjoint hop fits, composition helper, prediction and verdict, summary.
 - `tests/test_chain.py` (new).
 - `scripts/07_chain_prepare.py` (new): Gemma-2 recall filter, Gemma-2 key extraction, slicing of Path 1 keys, the re-extraction check. Output dir `artifacts/chain_gemma2-9b_qwen3-8b_gemma3-12b/`.
 - `scripts/08_chain_eval.py` (new): both directions, sweeps, cross-fit test, hop-1 evaluation. Writes `chain_results.json`: config, layers, sweep matrices, per-condition rates and CIs, verdicts, per-fold rows, per-pair rows. Per-fold progress lines are printed with `flush=True`. A `--limit-pairs` flag caps pairs per fold and a `--layer-subset` flag thins the sweep grids, for a quick smoke run before the full run.
@@ -114,7 +121,7 @@ Conditions, swapped into C at L_C, exact prefix with `evaluate_swaps_exact(..., 
 ## Cost
 
 - Step 7: Gemma-2-9B recall over about 2,960 facts plus 15-layer extraction: well under an hour.
-- Step 8: per direction, a 15 × 13 direct sweep and a 13-layer hub sweep on val with the fast metric, then exact evaluation of 7 conditions on about 1,900 pairs in C and 2 conditions in B. Estimated 2–3 h total, run in the background.
+- Step 8: per direction, a 15 × 13 direct sweep and a 13-layer hub sweep on val with the fast metric, then exact evaluation of 9 conditions on about 1,900 pairs in C and 2 conditions in B. Estimated 2–3 h total, run in the background.
 
 ## Left to the builder
 
