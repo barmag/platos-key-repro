@@ -6,10 +6,24 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
+from platos_key.dark import wilson_interval
 from platos_key.data import FactRecord
+from platos_key.holdout import holdout_verdict, paired_bootstrap_diff
 from platos_key.procrustes import ProcrustesMap
 
 SPLITS = ("train", "val", "test")
+C_CONDITIONS = (
+    "direct",
+    "chain",
+    "self_swap",
+    "hop2_only",
+    "control_random",
+    "control_shuffled",
+    "chain_shuffled_hop1",
+    "path1_repro",
+)
+B_CONDITIONS = ("hop1_only", "self_swap_B", "path1_repro_B")
+CONTROLS = ("control_random", "control_shuffled", "chain_shuffled_hop1")
 
 
 def subset_splits(
@@ -89,3 +103,92 @@ def compose_procrustes(first: ProcrustesMap, second: ProcrustesMap) -> Procruste
         scale=first.scale * second.scale,
         n_train=min(first.n_train, second.n_train),
     )
+
+
+def rate_with_ci(flags: Sequence[bool]) -> dict:
+    """Rate, Wilson 95% CI, hits and count for a list of per-pair flags."""
+    n = len(flags)
+    k = int(sum(bool(f) for f in flags))
+    if n == 0:
+        nan = float("nan")
+        return {"rate": nan, "ci_lo": nan, "ci_hi": nan, "k": 0, "n": 0}
+    lo, hi = wilson_interval(k, n)
+    return {"rate": k / n, "ci_lo": lo, "ci_hi": hi, "k": k, "n": n}
+
+
+_VERDICT_LABELS = {
+    "carries_over": "composes",
+    "partly": "partly_composes",
+    "does_not_carry_over": "does_not_compose",
+}
+
+
+def chain_verdict(
+    retention: float | None,
+    chain_ci: tuple[float, float],
+    control_cis: Sequence[tuple[float, float]],
+) -> str:
+    """Pre-registered rule: composes / partly_composes / does_not_compose."""
+    return _VERDICT_LABELS[holdout_verdict(retention, chain_ci, control_cis)]
+
+
+def compounding_reading(predicted: float, chain_ci: tuple[float, float]) -> str:
+    """Where the compounding prediction falls relative to the chain's CI."""
+    lo, hi = chain_ci
+    if not all(np.isfinite(v) for v in (predicted, lo, hi)):
+        return "undefined"
+    if predicted < lo:
+        return "better_than_compounding"
+    if predicted > hi:
+        return "worse_than_compounding"
+    return "matches_compounding"
+
+
+def _ratio(num: float, den: float) -> float | None:
+    if not np.isfinite(num) or not np.isfinite(den) or den <= 0:
+        return None
+    return float(num / den)
+
+
+def _table(rows: Sequence[dict], conditions: Sequence[str], metric: str) -> dict[str, dict]:
+    return {
+        cond: rate_with_ci([row[metric][cond] for row in rows if cond in row[metric]])
+        for cond in conditions
+    }
+
+
+def summarize_direction(c_rows: Sequence[dict], b_rows: Sequence[dict]) -> dict:
+    """Rates, retentions, compounding prediction, verdict and chain - direct difference."""
+    exact = {**_table(c_rows, C_CONDITIONS, "exact"), **_table(b_rows, B_CONDITIONS, "exact")}
+    first = {**_table(c_rows, C_CONDITIONS, "first"), **_table(b_rows, B_CONDITIONS, "first")}
+    rate = {cond: exact[cond]["rate"] for cond in exact}
+
+    retention = _ratio(rate["chain"], rate["direct"])
+    r1 = _ratio(rate["hop1_only"], rate["self_swap_B"])
+    r2 = _ratio(rate["hop2_only"], rate["self_swap"])
+    predicted = None if r1 is None or r2 is None else float(rate["self_swap"] * r1 * r2)
+    chain_ci = (exact["chain"]["ci_lo"], exact["chain"]["ci_hi"])
+
+    paired_rows = [r for r in c_rows if "chain" in r["exact"] and "direct" in r["exact"]]
+    paired = paired_bootstrap_diff(
+        np.array([r["exact"]["chain"] for r in paired_rows], dtype=bool),
+        np.array([r["exact"]["direct"] for r in paired_rows], dtype=bool),
+        seed=0,
+    )
+    controls = [
+        (exact[c]["ci_lo"], exact[c]["ci_hi"]) for c in CONTROLS if exact[c]["n"] > 0
+    ]
+    return {
+        "exact": exact,
+        "first": first,
+        "retention_chain_vs_direct": retention,
+        "retention_direct_vs_self": _ratio(rate["direct"], rate["self_swap"]),
+        "r1": r1,
+        "r2": r2,
+        "predicted_chain": predicted,
+        "compounding": compounding_reading(
+            float("nan") if predicted is None else predicted, chain_ci
+        ),
+        "verdict": chain_verdict(retention, chain_ci, controls),
+        "paired_diff": paired,
+    }

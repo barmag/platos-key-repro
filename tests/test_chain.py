@@ -4,11 +4,15 @@ import numpy as np
 import pytest
 
 from platos_key.chain import (
+    chain_verdict,
     check_key_alignment,
     compose_procrustes,
+    compounding_reading,
+    rate_with_ci,
     slice_keys,
     subject_folds,
     subset_splits,
+    summarize_direction,
 )
 from platos_key.data import FactRecord
 from platos_key.procrustes import apply_procrustes, fit_procrustes
@@ -118,3 +122,80 @@ def test_compose_with_inverse_is_identity():
     fwd, back = fit_procrustes(x, y), fit_procrustes(y, x)
     p = rng.normal(size=(9, 6))
     np.testing.assert_allclose(apply_procrustes(compose_procrustes(fwd, back), p), p, atol=1e-8)
+
+
+def test_rate_with_ci_empty():
+    r = rate_with_ci([])
+    assert r["n"] == 0 and r["k"] == 0
+    assert np.isnan(r["rate"])
+
+
+def test_rate_with_ci_counts():
+    r = rate_with_ci([True, False, True, True])
+    assert r["k"] == 3 and r["n"] == 4 and r["rate"] == 0.75
+    assert r["ci_lo"] < 0.75 < r["ci_hi"]
+
+
+def test_chain_verdict_labels():
+    assert chain_verdict(0.85, (0.1, 0.2), [(0.0, 0.05)]) == "composes"
+    assert chain_verdict(0.5, (0.1, 0.2), [(0.0, 0.05)]) == "partly_composes"
+    assert chain_verdict(0.5, (0.03, 0.1), [(0.0, 0.05)]) == "does_not_compose"
+
+
+def test_chain_verdict_undefined_retention():
+    assert chain_verdict(None, (0.1, 0.2), [(0.0, 0.05)]) == "partly_composes"
+
+
+def test_compounding_reading_cases():
+    ci = (0.15, 0.25)
+    assert compounding_reading(0.10, ci) == "better_than_compounding"
+    assert compounding_reading(0.20, ci) == "matches_compounding"
+    assert compounding_reading(0.30, ci) == "worse_than_compounding"
+    assert compounding_reading(float("nan"), ci) == "undefined"
+
+
+def _row(fold: int, flags: dict[str, bool]) -> dict:
+    return {
+        "fold": fold,
+        "relation_id": "P1",
+        "donor_fact_id": 0,
+        "recipient_fact_id": 1,
+        "exact": dict(flags),
+        "first": dict(flags),
+        "generated": dict.fromkeys(flags, ""),
+    }
+
+
+def test_summarize_direction_end_to_end():
+    c_rows = []
+    for i in range(10):
+        c_rows.append(
+            _row(
+                i % 2,
+                {
+                    "direct": i < 6,
+                    "chain": i < 3,
+                    "self_swap": i < 8,
+                    "hop2_only": i < 4,
+                    "control_random": False,
+                    "control_shuffled": False,
+                    "chain_shuffled_hop1": False,
+                },
+            )
+        )
+    b_rows = [_row(i % 2, {"hop1_only": i < 5, "self_swap_B": True}) for i in range(10)]
+    s = summarize_direction(c_rows, b_rows)
+    assert s["retention_chain_vs_direct"] == pytest.approx(0.5)
+    assert s["retention_direct_vs_self"] == pytest.approx(0.75)
+    assert s["r1"] == pytest.approx(0.5)
+    assert s["r2"] == pytest.approx(0.5)
+    assert s["predicted_chain"] == pytest.approx(0.8 * 0.5 * 0.5)
+    assert s["verdict"] in {"partly_composes", "does_not_compose"}
+    assert s["compounding"] in {
+        "better_than_compounding",
+        "matches_compounding",
+        "worse_than_compounding",
+    }
+    assert s["paired_diff"]["diff"] == pytest.approx(-0.3)
+    assert s["exact"]["path1_repro"]["n"] == 0
+    assert s["exact"]["hop1_only"]["n"] == 10
