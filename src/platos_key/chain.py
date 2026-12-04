@@ -203,3 +203,31 @@ def summarize_direction(c_rows: Sequence[dict], b_rows: Sequence[dict]) -> dict:
         "verdict": chain_verdict(retention, chain_ci, controls),
         "paired_diff": paired,
     }
+
+
+def key_space_compounding(folds: Sequence[dict]) -> dict:
+    """Compounding prediction in key space, defined at any hub layer.
+
+    Pools each fold's ``key_space`` cosine and top-1 retrieval for ``hop1`` (hop 1 output vs the
+    hub's true keys), ``hop2_only`` and ``chain``, weighted by ``n_test_facts``. The prediction is
+    the product of the two hops; it is read against the chain's pooled top-1 Wilson CI.
+    """
+    weights = np.array([f["n_test_facts"] for f in folds], dtype=np.float64)
+    pooled: dict[str, dict[str, float]] = {}
+    for name in ("hop1", "hop2_only", "chain"):
+        pooled[name] = {
+            metric: float(np.average([f["key_space"][name][metric] for f in folds], weights=weights))
+            for metric in ("cosine", "top1_retrieval")
+        }
+    n = int(weights.sum())
+    hits = int(round(pooled["chain"]["top1_retrieval"] * n))
+    ci = wilson_interval(hits, n)
+    predicted = pooled["hop1"]["top1_retrieval"] * pooled["hop2_only"]["top1_retrieval"]
+    return {
+        **pooled,
+        "n_facts": n,
+        "predicted_top1": predicted,
+        "predicted_cosine": pooled["hop1"]["cosine"] * pooled["hop2_only"]["cosine"],
+        "chain_top1_ci": ci,
+        "compounding": compounding_reading(predicted, ci),
+    }

@@ -10,6 +10,7 @@ from platos_key.chain import (
     check_key_alignment,
     compose_procrustes,
     compounding_reading,
+    key_space_compounding,
     rate_with_ci,
     slice_keys,
     subject_folds,
@@ -253,3 +254,32 @@ def test_summarize_direction_random_hub_blocks_partly():
     for row in c_rows:
         row["exact"]["chain_random_hub"] = False
     assert summarize_direction(c_rows, b_rows)["verdict"] == "partly_composes"
+
+
+def _ks_fold(n: int, hop1: float, hop2: float, chain: float) -> dict:
+    return {
+        "n_test_facts": n,
+        "key_space": {
+            "hop1": {"cosine": hop1 / 2, "top1_retrieval": hop1},
+            "hop2_only": {"cosine": hop2 / 2, "top1_retrieval": hop2},
+            "chain": {"cosine": chain / 2, "top1_retrieval": chain},
+        },
+    }
+
+
+def test_key_space_compounding_pools_by_facts_and_predicts():
+    folds = [_ks_fold(100, 0.5, 0.8, 0.5), _ks_fold(300, 0.7, 0.8, 0.5)]
+    ks = key_space_compounding(folds)
+    assert ks["hop1"]["top1_retrieval"] == pytest.approx(0.65)
+    assert ks["hop1"]["cosine"] == pytest.approx(0.325)
+    assert ks["hop2_only"]["top1_retrieval"] == pytest.approx(0.8)
+    assert ks["predicted_top1"] == pytest.approx(0.65 * 0.8)
+    assert ks["predicted_cosine"] == pytest.approx(0.325 * 0.4)
+    assert ks["chain_top1_ci"][0] < 0.5 < ks["chain_top1_ci"][1]
+    assert ks["n_facts"] == 400
+    assert ks["compounding"] == "matches_compounding"
+
+
+def test_key_space_compounding_reads_worse_than_compounding():
+    ks = key_space_compounding([_ks_fold(400, 0.9, 0.9, 0.4)])
+    assert ks["compounding"] == "worse_than_compounding"

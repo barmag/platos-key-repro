@@ -23,6 +23,7 @@ import torch
 from platos_key.chain import (
     SPLITS,
     compose_procrustes,
+    key_space_compounding,
     subject_folds,
     subject_halves,
     summarize_direction,
@@ -266,6 +267,9 @@ def _run_direction(
                 ("chain_random_hub", chain_rand), ("hop2_only", hop2),
             )
         }
+        key_space["hop1"] = key_space_metrics(
+            apply_procrustes(hop1, t_src), x_hub[test_ids], hop1.mu_b
+        )
         per_pair, rates = _score(model, tok, pairs, conds, args)
         c_rows.extend(_pair_rows(f, pairs, recs, per_pair))
         fold_rows.append({"fold": f, "n_fit": int(len(fit_ids)), "n_h1": int(len(h1)),
@@ -300,6 +304,8 @@ def _run_direction(
               f"self_B={rates['self_swap_B']['exact'] * 100:.1f}%", flush=True)
     _free(model)
 
+    summary = summarize_direction(c_rows, b_rows)
+    summary["key_space_compounding"] = key_space_compounding(fold_rows)
     return {
         "models": {"src": s, "hub": h, "dst": d},
         "layers": {"src": l_src, "hub": l_hub, "dst": l_dst},
@@ -307,7 +313,7 @@ def _run_direction(
         "direct_sweep": {"src_layers": src_grid, "dst_layers": dst_grid, "val_first": sweep.tolist()},
         "hub_sweep": hub_sweep,
         "direct_val_first": float(sweep[bi, bj]),
-        "summary": summarize_direction(c_rows, b_rows),
+        "summary": summary,
         "folds": fold_rows,
         "pairs_c": c_rows,
         "pairs_b": b_rows,
@@ -364,6 +370,10 @@ def main() -> None:
               f"vs_full={_fmt(sm['retention_chain_vs_direct_full'])} r1={_fmt(sm['r1'])} "
               f"r2={_fmt(sm['r2'])} predicted={_fmt(sm['predicted_chain'])} "
               f"verdict={sm['verdict']} compounding={sm['compounding']}")
+        ks = sm["key_space_compounding"]
+        print(f"     key space top1: hop1={ks['hop1']['top1_retrieval']:.3f} "
+              f"hop2={ks['hop2_only']['top1_retrieval']:.3f} chain={ks['chain']['top1_retrieval']:.3f} "
+              f"predicted={ks['predicted_top1']:.3f} -> {ks['compounding']}")
         for c in ("path1_repro", "path1_repro_B"):
             if ex[c]["n"]:
                 print(f"     {c}={ex[c]['rate'] * 100:.1f}% (n={ex[c]['n']})")
