@@ -116,3 +116,17 @@ def test_fast_svd_matches_exact_procrustes(d_a: int, d_b: int, n_samples: int) -
     assert np.isclose(fast.scale, exact.scale, rtol=1e-5)
     assert np.allclose(fast.R, exact.R, atol=1e-4)
     assert np.allclose(apply_procrustes(fast, z_a), apply_procrustes(exact, z_a), atol=1e-4)
+
+
+def test_fit_procrustes_falls_back_when_numpy_svd_does_not_converge(monkeypatch):
+    rng = np.random.default_rng(7)
+    a, b = rng.normal(size=(30, 6)), rng.normal(size=(30, 5))
+    expected = fit_procrustes(a, b)
+
+    def _fail(*args, **kwargs):
+        raise np.linalg.LinAlgError("SVD did not converge")
+
+    monkeypatch.setattr(np.linalg, "svd", _fail)
+    got = fit_procrustes(a, b)
+    np.testing.assert_allclose(got.R, expected.R, atol=1e-10)
+    assert got.scale == pytest.approx(expected.scale)

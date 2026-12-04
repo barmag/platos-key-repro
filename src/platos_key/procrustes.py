@@ -76,7 +76,14 @@ def fit_procrustes(z_a: np.ndarray, z_b: np.ndarray, *, fast_svd: bool = False) 
         rotation = (u_t @ vt_t).numpy().astype(np.float64)
     else:
         cross_cov = zb_c.T @ za_c
-        u, _, vt = np.linalg.svd(cross_cov, full_matrices=False)
+        try:
+            u, _, vt = np.linalg.svd(cross_cov, full_matrices=False)
+        except np.linalg.LinAlgError:
+            # LAPACK gesdd can fail on badly scaled keys (e.g. Gemma-3 outlier dimensions);
+            # the slower QR-based gesvd driver converges on them.
+            import scipy.linalg
+
+            u, _, vt = scipy.linalg.svd(cross_cov, full_matrices=False, lapack_driver="gesvd")
         rotation = u @ vt
     scale = norm_b / norm_a
 
