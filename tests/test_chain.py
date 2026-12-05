@@ -10,6 +10,7 @@ from platos_key.chain import (
     check_key_alignment,
     compose_procrustes,
     compounding_reading,
+    drop_fact_rows,
     key_space_compounding,
     rate_with_ci,
     slice_keys,
@@ -283,3 +284,14 @@ def test_key_space_compounding_pools_by_facts_and_predicts():
 def test_key_space_compounding_reads_worse_than_compounding():
     ks = key_space_compounding([_ks_fold(400, 0.9, 0.9, 0.4)])
     assert ks["compounding"] == "worse_than_compounding"
+
+
+def test_drop_fact_rows_removes_listed_facts_per_split():
+    records = [_f(i) for i in range(8)]
+    idx = {"train": np.arange(0, 4), "val": np.arange(4, 6), "test": np.arange(6, 8)}
+    out = drop_fact_rows(idx, records, {1, 3, 7})
+    assert out["train"].tolist() == [0, 2]
+    assert out["val"].tolist() == [4, 5]
+    assert out["test"].tolist() == [6]
+    assert all(v.dtype == np.int64 for v in out.values())
+    assert idx["train"].tolist() == [0, 1, 2, 3]

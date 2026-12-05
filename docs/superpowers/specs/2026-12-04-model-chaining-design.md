@@ -54,6 +54,10 @@ Expected size: about 2,000–2,500 facts. The 3-way overlap of Path 1 and the Ge
 - Write one npz per model (`keys_gemma2.npz`, `keys_qwen3.npz`, `keys_gemma3.npz`) in the existing format: `layers`, `num_layers`, `{train,val,test}_L{layer}`, rows in `chain_facts.json` order.
 - **Check:** for 16 random chain facts, re-extract the Qwen3 key at one layer and compare it with the sliced row (max abs diff below bf16 noise). This catches a misaligned slice.
 
+### Position-0 facts (revision after the first full run, approved by the user)
+
+Step 8 drops every fact whose last subject token is at position 0 of the prompt under any of the three tokenizers (`find_last_subject_token(...) == 0`). Qwen3 adds no BOS token, so for a single-token subject at the start of the prompt its key is the attention-sink state: norms about 60× the median at L12–L24. In the first full run 10 such facts dominated the Frobenius-norm scale of whichever half held them: fold 4's hop 2 half had none, its scale came out 3.5× larger, and the chain's outputs were 4× too long (chain 16% / 15% against 25–39% in other folds). The rule drops exactly those 10 facts (Gemma-2 and Gemma-3 tokenizers: none). The dropped IDs are recorded in `chain_results.json`.
+
 ### Disjoint halves (revision after the smoke run)
 
 Any fit set (train for layer selection; a fold's fit facts for the test) is split **by subject** into two halves, H1 and H2, with a fixed seed (`subject_halves`). Hop 1 (A → B) is fit on H1, hop 2 (B → C) on H2, and the headline direct map (A → C) on H1, so every map in the comparison sees the same number of facts and hop 2 never sees the facts hop 1 was fit on. This is also the realistic use of a hub: each spoke is fit on its own data. `direct_full`, fit on H1 ∪ H2, is reported as an extra reference line.

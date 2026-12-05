@@ -231,3 +231,13 @@ def key_space_compounding(folds: Sequence[dict]) -> dict:
         "chain_top1_ci": ci,
         "compounding": compounding_reading(predicted, ci),
     }
+
+
+def drop_fact_rows(
+    idx: dict[str, np.ndarray], records: Sequence[FactRecord], drop_fact_ids: set[int]
+) -> dict[str, np.ndarray]:
+    """Remove from each split's record indices the records whose ``fact_id`` is listed."""
+    return {
+        split: np.array([i for i in rows if records[i].fact_id not in drop_fact_ids], dtype=np.int64)
+        for split, rows in idx.items()
+    }

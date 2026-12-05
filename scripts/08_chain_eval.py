@@ -6,6 +6,10 @@ validation, then sweep only the hub layer for the chain with the same endpoint l
 set is split by subject into halves H1 / H2: hop 1 and the direct map are fit on H1, hop 2 on H2,
 so the chain cannot relay fact identity through the hub. A random-noise hub is a control. Then load
 the hub model to score hop 1 alone.
+
+Facts whose last subject token is at position 0 in any model's tokenization are dropped: with no
+BOS token (Qwen3), that key is the attention-sink state, with norms ~60x the median, and it
+dominates the Frobenius-norm scale of whichever half it lands in.
 """
 
 from __future__ import annotations
@@ -23,12 +27,18 @@ import torch
 from platos_key.chain import (
     SPLITS,
     compose_procrustes,
+    drop_fact_rows,
     key_space_compounding,
     subject_folds,
     subject_halves,
     summarize_direction,
 )
-from platos_key.data import FactRecord, build_swap_pairs, load_splits_json
+from platos_key.data import (
+    FactRecord,
+    build_swap_pairs,
+    find_last_subject_token,
+    load_splits_json,
+)
 from platos_key.holdout import key_space_metrics, load_aligned_keys
 from platos_key.modeling import (
     evaluate_swaps_exact,
@@ -112,6 +122,19 @@ def _free(model: Any) -> None:
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _position0_fact_ids(records: list[FactRecord], model_ids: list[str]) -> dict[str, list[int]]:
+    """Per model, fact IDs whose last subject token is the first token of the prompt."""
+    from transformers import AutoTokenizer
+
+    out = {}
+    for model_id in model_ids:
+        tok = AutoTokenizer.from_pretrained(model_id)
+        out[model_id] = [
+            r.fact_id for r in records if find_last_subject_token(r.prompt, r.subject, tok) == 0
+        ]
+    return out
 
 
 def _pairs(records: list[FactRecord], first_ids: list[int], seed: int, limit: int | None) -> list:
@@ -331,6 +354,12 @@ def main() -> None:
     records = [r for k in SPLITS for r in splits[k]]
     offsets = np.cumsum([0] + [sizes[k] for k in SPLITS])
     idx = {k: np.arange(offsets[i], offsets[i + 1]) for i, k in enumerate(SPLITS)}
+    position0 = _position0_fact_ids(records, [args.a_id, args.b_id, args.c_id])
+    dropped = set().union(*position0.values())
+    idx = drop_fact_rows(idx, records, dropped)
+    print(f"Dropped {len(dropped)} position-0 facts: "
+          f"{ {m: len(v) for m, v in position0.items()} }; kept "
+          f"{ {k: len(v) for k, v in idx.items()} }", flush=True)
     models = {
         "a": {"id": args.a_id, "name": args.a_name},
         "b": {"id": args.b_id, "name": args.b_name},
@@ -345,6 +374,8 @@ def main() -> None:
             "models": models,
             "grids": {name: k.grid for name, k in keys.items()},
             "n_facts": sizes,
+            "dropped_position0": {m: sorted(v) for m, v in position0.items()},
+            "n_facts_kept": {k: len(v) for k, v in idx.items()},
         },
         "directions": {},
     }
