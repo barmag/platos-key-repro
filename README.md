@@ -1,6 +1,6 @@
 # platos-key-repro
 
-Minimal reproduction of [Plato's Key (Hazy Research, 2026-11-25)](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key): closed-form orthogonal Procrustes rotation + global scale for cross-model factual key transfer across `google/gemma-2-2b` ↔ `Qwen/Qwen2.5-1.5B` (baseline PoC), `google/gemma-3-12b-pt` ↔ `Qwen/Qwen3-8B-Base` (Path 1 scaled run), and three Gemma 4 architectures (`gemma-4-12B` dense, `gemma-4-E4B` PLE + KV sharing, `gemma-4-26B-A4B` MoE) ↔ `Qwen/Qwen3-8B-Base` (Path 2), alongside self-swap ceiling, random/shuffled controls, and mutual nearest-neighbor (mKNN) layer selection. A [dark-memory experiment](#dark-memories-path-1) on the Path 1 pair tests whether a rotated key makes the recipient recall facts it misses on its own. An [unseen-relation holdout](#unseen-relation-holdout-path-1) tests whether the map transfers relations it was not fit on.
+Minimal reproduction of [Plato's Key (Hazy Research, 2026-11-25)](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key): closed-form orthogonal Procrustes rotation + global scale for cross-model factual key transfer across `google/gemma-2-2b` ↔ `Qwen/Qwen2.5-1.5B` (baseline PoC), `google/gemma-3-12b-pt` ↔ `Qwen/Qwen3-8B-Base` (Path 1 scaled run), and three Gemma 4 architectures (`gemma-4-12B` dense, `gemma-4-E4B` PLE + KV sharing, `gemma-4-26B-A4B` MoE) ↔ `Qwen/Qwen3-8B-Base` (Path 2), alongside self-swap ceiling, random/shuffled controls, and mutual nearest-neighbor (mKNN) layer selection. A [dark-memory experiment](#dark-memories-path-1) on the Path 1 pair tests whether a rotated key makes the recipient recall facts it misses on its own. An [unseen-relation holdout](#unseen-relation-holdout-path-1) tests whether the map transfers relations it was not fit on. [Model chaining](#model-chaining-gemma-2--qwen3--gemma-3) tests whether maps compose: Gemma-2-9B → Qwen3-8B → Gemma-3-12B against the direct Gemma-2 → Gemma-3 map.
 
 ## Results Summary (Held-Out Test Exact Prefix Accuracy)
 
@@ -8,7 +8,7 @@ Minimal reproduction of [Plato's Key (Hazy Research, 2026-11-25)](https://hazyre
 |---|---:|---:|---|---:|---:|---:|---:|---:|
 | `gemma-2-2b` → `Qwen2.5-1.5B` | 1,855 | 350 | L18 (73.1%) → L12 (46.4%) | 40.0% | 23.7% | 59.3% | 0.0% | 1.7% / 1.7% |
 | `Qwen2.5-1.5B` → `gemma-2-2b` | 1,855 | 350 | L26 (96.4%) → L6 (26.9%) | 46.0% | 38.0% | 82.6% | 0.0% | 2.9% / 2.3% |
-| `gemma-3-12b-pt` → `Qwen3-8B-Base` | 2,213 | 444 | L20 (43.8%) → L18 (52.8%) | 41.7% | 18.5% | 44.3% | 0.0% | 2.9% / 3.2% |
+| `gemma-3-12b-pt` → `Qwen3-8B-Base`§ | 2,213 | 444 | L20 (43.8%) → L18 (52.8%) | 41.7% | 18.5% | 44.3% | 0.0% | 2.9% / 3.2% |
 | `Qwen3-8B-Base` → `gemma-3-12b-pt` | 2,213 | 444 | L30 (86.1%) → L12 (27.1%) | **53.6%** | **40.1%** | **74.8%** | 0.0% | 1.8% / 2.5% |
 | `gemma-4-12B` → `Qwen3-8B-Base` | 2,274 | 459 | L32 (68.8%) → L15 (44.4%) | 46.0% | 17.6% | 38.4% | 0.4% | 2.4% / 1.3% |
 | `Qwen3-8B-Base` → `gemma-4-12B` | 2,274 | 459 | L30 (86.1%) → L24 (52.1%) | 52.3% | 33.3% | 63.7% | 0.0% | 2.4% / 3.5% |
@@ -20,6 +20,8 @@ Minimal reproduction of [Plato's Key (Hazy Research, 2026-11-25)](https://hazyre
 *(Paper medians across 20 pairs: Self-Swap 55%, Rotated Key 41%, Retention ~73%, mKNN 4.5%.)*
 
 † E4B recipient: zeroing the per-layer-embedding (PLE) input at the swapped position lowers transfer (self-swap 21.7%, rotated 16.6%). Every recipient layer ≥ 23 transfers 0% because of KV sharing; see [Path 2 Findings](#path-2-findings--gemma-4).
+
+§ Probably inflated by 10 Qwen3 attention-sink keys. Qwen3 adds no BOS token, so a single-token subject at the start of the prompt ("Spain's capital city,") puts its key at position 0, with norms ~60× the median at L12–L24. Eight of these facts are in the train split; they make this map's keys ~4.7× too long, which transfers better into Qwen3 at L18. Refit without them on the chaining facts, this map transfers 12.8% instead of 19.6%. See [Model Chaining](#model-chaining-gemma-2--qwen3--gemma-3).
 
 ‡ MoE recipient: mean top-8 expert-set Jaccard with self-swap routing is 0.545 for the rotated key, against 0.431 for no swap and 0.303 / 0.355 for random / shuffled rotations.
 
@@ -226,10 +228,59 @@ uv run --no-sync python scripts/06_relation_holdout.py \
 uv run --no-sync jupyter lab notebooks/04_relation_holdout.ipynb
 ```
 
+## Model Chaining (Gemma-2 → Qwen3 → Gemma-3)
+
+Do Procrustes maps compose? Gemma-2-9B keys are mapped into Qwen3-8B (hop 1), then into Gemma-3-12B (hop 2), and the chain is compared with the direct Gemma-2 → Gemma-3 map, in both directions. Qwen3 is always the hub. Gemma-2 → Gemma-3 also asks whether a new model generation is as far apart as a new family.
+
+- **Facts:** Path 1's 2,959 shared facts that Gemma-2-9B also recalls (2,730), keeping Path 1's splits, minus 10 position-0 facts (below): 2,027 / 276 / 417 train / val / test.
+- **Layers:** a direct sweep on validation picks the endpoints. The chain keeps them and sweeps only Qwen3's layer, so chain and direct differ only by the detour.
+- **Test:** 5-fold cross-fit by subject over train + test, all conditions on the same ≈2,420 swap pairs per direction, exact prefix.
+- **Disjoint halves.** Each fit set is split by subject into halves: hop 1 and the headline direct map are fit on one, hop 2 on the other. The first design fit every map on the same facts, and with fewer facts (~2,000) than dimensions (3,584–4,096) that lets *any* hub relay fact identity: a hub of random Gaussian noise chained as well as Qwen3 (top-1 retrieval 0.643 vs 0.667 direct). With disjoint halves that random-hub chain drops to ≈0, and it is now a control.
+- **Verdict rule (fixed before the run):** R = chain / direct ≥ 0.8 → *composes*; otherwise, chain above every control (Wilson CIs) → *partly composes*; otherwise *does not compose*.
+
+Design: [`docs/superpowers/specs/2026-12-04-model-chaining-design.md`](docs/superpowers/specs/2026-12-04-model-chaining-design.md). Charts, per-fold tables and examples: `notebooks/05_model_chaining.ipynb`.
+
+| | Gemma-2 → Qwen3 → Gemma-3 | Gemma-3 → Qwen3 → Gemma-2 |
+|---|---:|---:|
+| Layers (src → hub → dst) | L36 → L33 → L12 | L40 → L27 → L15 |
+| Self-swap (destination) | 56.5% | 51.4% |
+| Direct, full fit (reference) | 41.0% | 43.2% |
+| Direct, half fit | 37.1% | 38.7% |
+| **Chain** | **30.6%** | **31.5%** |
+| Hop 2 alone (Qwen3's true key → destination) | 36.7% | 42.9% |
+| Hop 1 alone / self-swap, in Qwen3 at the hub layer | 0.0% / 0.0% | 0.4% / 0.8% |
+| Controls: random / shuffled / shuffled hop 1 / random hub | 1.7 / 2.6 / 2.6 / 1.9% | 2.4 / 3.0 / 4.0 / 2.4% |
+| **R = chain / direct** | **0.82** | **0.81** |
+| Chain − direct (paired bootstrap 95% CI) | −6.6 pts (−8.1, −5.0) | −7.2 pts (−8.5, −5.9) |
+| Verdict | composes | composes |
+| Compounding, behavioural (predicted chain) | undefined (n/a) | better than compounding (20.3%) |
+| Compounding, key space: predicted / observed top-1 | 0.579 / 0.649 → better | 0.604 / 0.513 → worse |
+
+*(Wilson 95% intervals are about ±1.9 points on each rate.)*
+
+- **Maps compose, just over the bar.** The chain keeps 82% / 81% of the size-matched direct map's transfer in both directions, far above every control (≤4%), and is steady across folds (28–34%). Against the direct map fit on twice the facts it keeps 75% / 73%. The detour costs about 7 points, and the CI excludes zero.
+- **A hub's keys need not be usable by the hub.** The sweeps picked Qwen3 L33 and L27, where Qwen3 cannot use a swapped key at all (self-swap 0–0.8%). The chain still works through them: composition happens in representation space, not through Qwen3's behaviour. The behavioural compounding prediction is therefore undefined in one direction and unreliable in the other.
+- **Key space: compounding is not the whole story.** Forward, the chain's keys retrieve the right fact better than the product of the two hops predicts (0.649 vs 0.579); reverse, worse (0.513 vs 0.604). Errors neither simply multiply nor cancel.
+- **A new Gemma generation is about as far as a new family.** Direct retention (direct / self-swap) for Gemma-2 ↔ Gemma-3 is 0.66 / 0.75 at half fit and 0.73 / 0.84 at full fit. That is in the range of the cross-family hops in this run (Qwen3 → Gemma-3 0.65, Qwen3 → Gemma-2 0.84, half fit) and Path 1's Qwen3 → Gemma-3 (0.75).
+- **Ten attention-sink keys changed the headline, and Path 1 too.** Qwen3 adds no BOS token, so for 10 facts with a single-token subject at the start of the prompt the key is the position-0 sink state, with norms ~60× the median at L12–L24. Procrustes' scale is a ratio of Frobenius norms, so whichever fit half held them got a very different scale. In the first full run, fold 4's hop-2 half held none: its scale came out 3.5× larger and the chain collapsed there (16% / 15% vs 25–39% in other folds), giving R = 0.67 / 0.75 (*partly composes*). Step 8 now drops facts whose subject ends at position 0 under any of the three tokenizers (exactly these 10). The same facts inflate Path 1's Gemma-3 → Qwen3 result (§ in the summary table).
+- **Sanity checks.** Path 1's layers on these facts and folds reproduce Qwen3 → Gemma-3 (42.2% vs 40.1%). Gemma-3 → Qwen3 gives 12.8% against 18.5%, outside the planned ±5 points; with the sink facts kept it gives 19.6%, so the gap is the sink effect, not a pipeline error. A unit test checks that the composed map equals applying the two maps in turn.
+
+```bash
+export HSA_OVERRIDE_GFX_VERSION=11.0.0
+CH=artifacts/chain_gemma2-9b_qwen3-8b_gemma3-12b
+# 7. Gemma-2-9B recall filter on Path 1's facts, Gemma-2 keys, sliced Path 1 keys (< 1 h)
+uv run --no-sync python scripts/07_chain_prepare.py
+# 8. Sweeps and 5-fold chain vs direct test, both directions (~2.5 h; writes $CH/chain_results.json)
+uv run --no-sync python scripts/08_chain_eval.py > $CH/chain_run.log 2>&1
+#    Quick smoke run first: --limit-pairs 24 --layer-subset 4 --output /tmp/chain_smoke.json
+uv run --no-sync jupyter lab notebooks/05_model_chaining.ipynb
+```
+
 ## Next Steps
 
 ### Additional Follow-Up Experiments
-- **3-model chaining ($A \to B \to C$):** Test transitive composition of Procrustes maps across three model families (e.g., `Qwen3` → `Gemma-3` → `Llama-3.1`/`Mistral`/`CohereLabs/tiny-aya-base`).
+- **Sink keys and scale in Path 1:** rerun Path 1 (and the Gemma 4 runs, which share Qwen3) without position-0 subject facts, or with a scale estimate robust to outlier keys; Gemma-3 also has 11× outlier keys at some layers (e.g. 32 facts at L24).
+- **Longer or different chains:** other hubs, a non-Gemma endpoint (`Llama-3.1`, `Mistral`), or more than three models; `scripts/07`–`08` take model IDs as arguments.
 - **Base ↔ Instruct & quantization ablations:** Test whether SFT/RLHF or 4-bit quantization preserves the Platonic key geometry.
 
 ## Tests & Lint
